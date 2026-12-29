@@ -1,0 +1,145 @@
+import json
+import os
+import sys
+from datetime import datetime, timezone
+import gspread
+import requests
+from google.oauth2.service_account import Credentials
+
+SCOPES = ["https://www.googleapis.com/auth/spreadsheets"]
+
+
+def require_env(name: str) -> str:
+    val = os.environ.get(name, "").strip()
+    if not val:
+        raise RuntimeError(f"Missing required environment variable: {name}")
+    return val
+
+
+def get_sheets_client() -> gspread.Client:
+    raw_json = require_env("GOOGLE_SERVICE_ACCOUNT_JSON")
+    info = json.loads(raw_json)
+    creds = Credentials.from_service_account_info(info, scopes=SCOPES)
+    return gspread.authorize(creds)
+
+
+def search_pixabay_videos(api_key: str, query: str) -> list[str]:
+    clean_query = (query.split(",")[0] if query else "psychology").strip()
+    resp = requests.get(
+        "https://pixabay.com/api/videos/",
+        params={"key": api_key, "q": clean_query, "per_page": 3},
+        timeout=30,
+    )
+    resp.raise_for_status()
+    hits = resp.json().get("hits", [])
+    urls = []
+    for h in hits:
+        videos = h.get("videos", {})
+        for quality in ("medium", "small", "large"):
+            if quality in videos and videos[quality].get("url"):
+                urls.append(videos[quality]["url"])
+                break
+    return urls
+
+
+def refresh_youtube_access_token(client_id: str, client_secret: str, refresh_token: str) -> str:
+    resp = requests.post(
+        "https://oauth2.googleapis.com/token",
+        data={
+            "client_id": client_id,
+            "client_secret": client_secret,
+            "refresh_token": refresh_token,
+            "grant_type": "refresh_token",
+        },
+        timeout=30,
+    )
+    resp.raise_for_status()
+    token = resp.json().get("access_token")
+    if not token:
+        raise RuntimeError("YouTube token refresh did not return access_token")
+    return token
+
+
+def verify_meta_targets(page_id: str, page_token: str, ig_user_id: str) -> dict:
+    fb_resp = requests.get(
+        f"https://graph.facebook.com/v21.0/{page_id}",
+        params={"fields": "id,name", "access_token": page_token},
+        timeout=30,
+    )
+    fb_resp.raise_for_status()
+
+    ig_resp = requests.get(
+        f"https://graph.facebook.com/v21.0/{ig_user_id}",
+        params={"fields": "id,username", "access_token": page_token},
+        timeout=30,
+    )
+    ig_resp.raise_for_status()
+    return {"fb": fb_resp.json(), "ig": ig_resp.json()}
+
+
+def main() -> int:
+    sheet_id = require_env("GOOGLE_SHEET_ID")
+    pixabay_key = require_env("PIXABAY_API_KEY")
+    yt_client_id = require_env("YT_CLIENT_ID")
+    yt_client_secret = require_env("YT_CLIENT_SECRET")
+    yt_refresh_token = require_env("YT_REFRESH_TOKEN")
+    fb_page_id = require_env("FB_PAGE_ID")
+    fb_page_token = require_env("FB_PAGE_ACCESS_TOKEN")
+    ig_user_id = require_env("IG_USER_ID")
+    publish_live = os.environ.get("PUBLISH_LIVE", "false").lower() == "true"
+
+    gc = get_sheets_client()
+    sh = gc.open_by_key(sheet_id)
+    planner = sh.worksheet("Planner")
+    analytics = sh.worksheet("Platform_Analytics")
+
+    records = planner.get_all_records()
+    headers = planner.row_values(1)
+    status_col = headers.index("status") + 1
+
+    pending_rows = []
+    for idx, row in enumerate(records, start=2):
+        if str(row.get("status", "")).strip().upper() == "PENDING":
+            pending_rows.append((idx, row))
+
+    if not pending_rows:
+        print("No PENDING rows found in Planner.")
+        return 0
+
+    yt_access_token = refresh_youtube_access_token(yt_client_id, yt_client_secret, yt_refresh_token)
+    meta_info = verify_meta_targets(fb_page_id, fb_page_token, ig_user_id)
+    print("Verified YouTube OAuth refresh and Meta targets:", meta_info["ig"].get("username"))
+
+    now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+
+    for row_num, row in pending_rows:
+        video_id = str(row.get("video_id", f"ROW-{row_num}"))
+        keywords = str(row.get("pixabay_keywords", "psychology"))
+        try:
+            clips = search_pixabay_videos(pixabay_key, keywords)
+            print(f"{video_id}: found {len(clips)} Pixabay clip(s)")
+
+            if not publish_live:
+                planner.update_cell(row_num, status_col, "DRY_RUN_OK")
+                analytics.append_row([
+                    now_iso,
+                    video_id,
+                    "pipeline_check",
+                    0,
+                    0,
+                    0,
+                    0,
+                    f"Verified APIs; {len(clips)} Pixabay candidates; yt_token_ok={bool(yt_access_token)}",
+                ])
+            else:
+                planner.update_cell(row_num, status_col, "READY_FOR_MEDIA")
+        except Exception as exc:
+            planner.update_cell(row_num, status_col, "FAILED")
+            print(f"Error processing {video_id}: {exc}", file=sys.stderr)
+            return 1
+
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
