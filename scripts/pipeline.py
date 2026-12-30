@@ -11,6 +11,7 @@ from google.oauth2.service_account import Credentials
 
 from media_builder import (
     download_clips,
+    render_long_video,
     render_vertical_reel,
     synthesize_voiceover,
     upload_video_to_github_release,
@@ -33,11 +34,11 @@ def get_sheets_client() -> gspread.Client:
     return gspread.authorize(creds)
 
 
-def search_pixabay_videos(api_key: str, query: str) -> list[str]:
+def search_pixabay_videos(api_key: str, query: str, limit: int = 3) -> list[str]:
     clean_query = (query.split(",")[0] if query else "psychology").strip()
     resp = requests.get(
         "https://pixabay.com/api/videos/",
-        params={"key": api_key, "q": clean_query, "per_page": 3},
+        params={"key": api_key, "q": clean_query, "per_page": max(limit, 3)},
         timeout=30,
     )
     resp.raise_for_status()
@@ -45,11 +46,11 @@ def search_pixabay_videos(api_key: str, query: str) -> list[str]:
     urls = []
     for h in hits:
         videos = h.get("videos", {})
-        for quality in ("medium", "small", "large"):
+        for quality in ("large", "medium", "small"):
             if quality in videos and videos[quality].get("url"):
                 urls.append(videos[quality]["url"])
                 break
-    return urls
+    return urls[:limit]
 
 
 def refresh_youtube_access_token(
@@ -134,15 +135,20 @@ def main() -> int:
 
     for row_num, row in pending_rows:
         video_id = str(row.get("video_id", f"ROW-{row_num}")).strip()
+        media_format = str(row.get("format", "short")).strip().lower()
+        if media_format not in ("short", "long"):
+            media_format = "short"
+
         keywords = str(row.get("pixabay_keywords", "psychology")).strip()
         script_text = str(
             row.get("script_body") or row.get("hook_title") or ""
         ).strip()
         hook_title = str(row.get("hook_title") or video_id).strip()
+        clip_limit = 6 if media_format == "long" else 3
 
         try:
-            clips = search_pixabay_videos(pixabay_key, keywords)
-            print(f"{video_id}: found {len(clips)} Pixabay clip(s)")
+            clips = search_pixabay_videos(pixabay_key, keywords, limit=clip_limit)
+            print(f"{video_id} ({media_format}): found {len(clips)} Pixabay clip(s)")
 
             with TemporaryDirectory() as tmp:
                 work_dir = Path(tmp)
@@ -150,35 +156,43 @@ def main() -> int:
                 out_mp4 = work_dir / f"{video_id}.mp4"
 
                 duration = synthesize_voiceover(script_text, audio_path, tts_voice)
-                downloaded = download_clips(clips, work_dir, limit=3)
-                render_vertical_reel(
-                    downloaded,
-                    audio_path,
-                    hook_title,
-                    out_mp4,
-                    work_dir,
-                    script_body=script_text,
-                )
+                downloaded = download_clips(clips, work_dir, limit=clip_limit)
+
+                if media_format == "long":
+                    render_long_video(
+                        downloaded, audio_path, hook_title, out_mp4, work_dir
+                    )
+                else:
+                    render_vertical_reel(
+                        downloaded,
+                        audio_path,
+                        hook_title,
+                        out_mp4,
+                        work_dir,
+                        script_body=script_text,
+                    )
+
                 media_url = upload_video_to_github_release(
                     out_mp4, video_id, gh_repo, gh_token
                 )
 
-            print(f"{video_id}: hosted reel URL -> {media_url} ({duration:.1f}s)")
+            print(f"{video_id}: hosted {media_format} URL -> {media_url} ({duration:.1f}s)")
 
             if not publish_live:
                 planner.update_cell(row_num, status_col, "RENDERED_DRY_RUN")
                 analytics.append_row([
                     now_iso,
                     video_id,
-                    "media_release",
+                    f"media_release_{media_format}",
                     0,
                     0,
                     0,
                     0,
-                    f"duration={duration:.1f}s; url={media_url}; yt_token_ok={bool(yt_access_token)}",
+                    f"format={media_format}; duration={duration:.1f}s; url={media_url}; yt_token_ok={bool(yt_access_token)}",
                 ])
             else:
-                # Hook YouTube Shorts, Facebook Reels, and Instagram Reels uploaders here.
+                # For format == "long", wire YouTube only (skip Meta Reels/Shorts).
+                # For format == "short", wire YouTube Shorts, Facebook Reels, and Instagram Reels.
                 planner.update_cell(row_num, status_col, "READY_FOR_MEDIA")
         except Exception as exc:
             planner.update_cell(row_num, status_col, "FAILED")
