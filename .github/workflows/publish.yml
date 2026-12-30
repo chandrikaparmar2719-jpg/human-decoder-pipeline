@@ -44,9 +44,10 @@ jobs:
           IG_USER_ID: ${{ secrets.IG_USER_ID }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GITHUB_REPOSITORY: ${{ github.repository }}
-          TTS_VOICE: ${{ vars.TTS_VOICE || 'en-US-AndrewMultilingualNeural' }}
-          TTS_RATE: ${{ vars.TTS_RATE || '-6%' }}
+          TTS_VOICE: ${{ vars.TTS_VOICE || 'en-US-BrianMultilingualNeural' }}
+          TTS_RATE: ${{ vars.TTS_RATE || '-8%' }}
+          TTS_PITCH: ${{ vars.TTS_PITCH || '-2Hz' }}
           AMBIENT_MUSIC_PATH: ${{ vars.AMBIENT_MUSIC_PATH || '' }}
-          AMBIENT_MUSIC_VOLUME: ${{ vars.AMBIENT_MUSIC_VOLUME || '0.08' }}
+          AMBIENT_MUSIC_VOLUME: ${{ vars.AMBIENT_MUSIC_VOLUME || '0.07' }}
           PUBLISH_LIVE: ${{ (github.event_name == 'schedule' && 'true') || inputs.publish_live || 'false' }}
         run: python scripts/pipeline.py
