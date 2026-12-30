@@ -122,10 +122,11 @@ def main() -> int:
     ig_user_id = require_env("IG_USER_ID")
     gh_repo = require_env("GITHUB_REPOSITORY")
     gh_token = require_env("GITHUB_TOKEN")
-    tts_voice = os.environ.get("TTS_VOICE", "en-US-AndrewMultilingualNeural").strip()
-    tts_rate = os.environ.get("TTS_RATE", "-6%").strip()
+    tts_voice = os.environ.get("TTS_VOICE", "en-US-BrianMultilingualNeural").strip()
+    tts_rate = os.environ.get("TTS_RATE", "-8%").strip()
+    tts_pitch = os.environ.get("TTS_PITCH", "-2Hz").strip()
     ambient_music_path = os.environ.get("AMBIENT_MUSIC_PATH", "").strip()
-    ambient_music_volume = float(os.environ.get("AMBIENT_MUSIC_VOLUME", "0.08"))
+    ambient_music_volume = float(os.environ.get("AMBIENT_MUSIC_VOLUME", "0.07"))
     publish_live = os.environ.get("PUBLISH_LIVE", "false").lower() == "true"
     max_rows_per_run = int(os.environ.get("MAX_ROWS_PER_RUN", "1"))
 
@@ -215,6 +216,7 @@ def main() -> int:
                     max_words=cue_max_words,
                     wrap_width=cue_wrap_width,
                     rate=tts_rate,
+                    pitch=tts_pitch,
                 )
                 mixed_audio_path = mix_ambient_bed(
                     voice_mp3=audio_path,
