@@ -74,8 +74,8 @@ def _build_timed_cues_from_words(
 
         hit_sentence_end = bool(re.search(r"[.!?][\"')\]]*$", token))
         hit_clause_end = len(current) >= 4 and bool(
-    re.search(r"[,;:][\"')\]]*$", token)
-)
+            re.search(r"[,;:][\"')\]]*$", token)
+        )
         hit_pause = len(current) >= 2 and gap >= 0.45
         hit_cap = len(current) >= max_words
 
@@ -228,6 +228,59 @@ def synthesize_voiceover(
     if cues_out:
         cues_out.write_text(json.dumps(cues), encoding="utf-8")
     return duration
+
+
+def mix_ambient_bed(
+    voice_mp3: Path,
+    out_mp3: Path,
+    work_dir: Path,
+    music_path: str | Path | None = None,
+    volume: float = 0.08,
+) -> Path:
+    src = Path(music_path).expanduser() if music_path else None
+    if not src or not src.exists() or not src.is_file():
+        return voice_mp3
+
+    duration = _probe_duration(voice_mp3)
+    vol = max(0.0, min(float(volume), 0.5))
+    fade_out_start = max(duration - 1.5, 0.0)
+    mixed_out = work_dir / out_mp3.name
+
+    filter_complex = (
+        f"[1:a]aloop=loop=-1:size=2e+09,volume={vol:.3f},"
+        f"afade=t=in:st=0:d=1.0,afade=t=out:st={fade_out_start:.2f}:d=1.5,"
+        f"atrim=0:{duration:.2f},asetpts=PTS-STARTPTS[bed];"
+        f"[0:a]volume=1.0[voice];"
+        f"[voice][bed]amix=inputs=2:duration=first:dropout_transition=2[out]"
+    )
+
+    try:
+        _run(
+            [
+                "ffmpeg",
+                "-y",
+                "-i",
+                str(voice_mp3),
+                "-stream_loop",
+                "-1",
+                "-i",
+                str(src),
+                "-filter_complex",
+                filter_complex,
+                "-map",
+                "[out]",
+                "-c:a",
+                "libmp3lame",
+                "-q:a",
+                "3",
+                str(mixed_out),
+            ],
+            timeout=300,
+        )
+        return mixed_out
+    except Exception as exc:
+        print(f"Ambient music mix skipped ({exc}); using dry voiceover")
+        return voice_mp3
 
 
 def download_clips(urls: list[str], work_dir: Path, limit: int = 3) -> list[Path]:
