@@ -1,14 +1,15 @@
 import asyncio
 import json
 import os
+import re
 import subprocess
 from pathlib import Path
 import edge_tts
 import requests
 
 
-def _run(cmd: list[str]) -> None:
-    subprocess.run(cmd, check=True)
+def _run(cmd: list[str], timeout: int = 900) -> None:
+    subprocess.run(cmd, check=True, timeout=timeout)
 
 
 def _probe_duration(media_path: Path) -> float:
@@ -106,18 +107,43 @@ def _escape_drawtext(text: str) -> str:
     )
 
 
-def render_vertical_reel(
+def _split_subtitle_chunks(script_body: str, max_chars: int = 68) -> list[str]:
+    cleaned = re.sub(r"\s+", " ", (script_body or "").strip())
+    if not cleaned:
+        return []
+    sentences = re.split(r"(?<=[.!?])\s+", cleaned)
+    chunks: list[str] = []
+    for sentence in sentences:
+        words = sentence.split()
+        current = ""
+        for word in words:
+            candidate = f"{current} {word}".strip() if current else word
+            if len(candidate) <= max_chars:
+                current = candidate
+            else:
+                if current:
+                    chunks.append(current)
+                current = word
+        if current:
+            chunks.append(current)
+    return chunks
+
+
+def _build_concat_video(
     clip_paths: list[Path],
     audio_path: Path,
-    hook_title: str,
-    out_mp4: Path,
     work_dir: Path,
-) -> Path:
+    width: int,
+    height: int,
+    min_clip_sec: float,
+    bg_color: str,
+    timeout: int,
+) -> tuple[Path, float]:
     duration = _probe_duration(audio_path)
     normalized: list[Path] = []
 
     if clip_paths:
-        per_clip = max(duration / len(clip_paths), 3.0)
+        per_clip = max(duration / len(clip_paths), min_clip_sec)
         for idx, clip in enumerate(clip_paths):
             norm = work_dir / f"norm_{idx}.mp4"
             _run(
@@ -131,7 +157,10 @@ def render_vertical_reel(
                     "-t",
                     f"{per_clip:.2f}",
                     "-vf",
-                    "scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,fps=30",
+                    (
+                        f"scale={width}:{height}:force_original_aspect_ratio=increase,"
+                        f"crop={width}:{height},fps=30"
+                    ),
                     "-an",
                     "-c:v",
                     "libx264",
@@ -142,7 +171,8 @@ def render_vertical_reel(
                     "-pix_fmt",
                     "yuv420p",
                     str(norm),
-                ]
+                ],
+                timeout=timeout,
             )
             normalized.append(norm)
     else:
@@ -154,7 +184,7 @@ def render_vertical_reel(
                 "-f",
                 "lavfi",
                 "-i",
-                f"color=c=0x0f172a:s=1080x1920:d={duration:.2f}:r=30",
+                f"color=c={bg_color}:s={width}x{height}:d={duration:.2f}:r=30",
                 "-c:v",
                 "libx264",
                 "-preset",
@@ -164,7 +194,8 @@ def render_vertical_reel(
                 "-pix_fmt",
                 "yuv420p",
                 str(bg),
-            ]
+            ],
+            timeout=timeout,
         )
         normalized.append(bg)
 
@@ -190,14 +221,111 @@ def render_vertical_reel(
             "-c:v",
             "copy",
             str(merged_video),
-        ]
+        ],
+        timeout=timeout,
+    )
+    return merged_video, duration
+
+
+def render_vertical_reel(
+    clip_paths: list[Path],
+    audio_path: Path,
+    hook_title: str,
+    out_mp4: Path,
+    work_dir: Path,
+    script_body: str = "",
+) -> Path:
+    merged_video, duration = _build_concat_video(
+        clip_paths=clip_paths,
+        audio_path=audio_path,
+        work_dir=work_dir,
+        width=1080,
+        height=1920,
+        min_clip_sec=3.0,
+        bg_color="0x0f172a",
+        timeout=600,
     )
 
     hook_escaped = _escape_drawtext(hook_title or "Human Decoder")
+    filters = [
+        "drawbox=x=0:y=120:w=iw:h=220:color=black@0.55:t=fill",
+        (
+            f"drawtext=text='{hook_escaped}':fontcolor=white:fontsize=54:"
+            "x=(w-text_w)/2:y=195:box=0"
+        ),
+    ]
+
+    chunks = _split_subtitle_chunks(script_body)
+    if chunks:
+        seg_dur = duration / len(chunks)
+        filters.append("drawbox=x=0:y=ih-360:w=iw:h=220:color=black@0.6:t=fill")
+        for idx, chunk in enumerate(chunks):
+            start_t = idx * seg_dur
+            end_t = duration if idx == len(chunks) - 1 else (idx + 1) * seg_dur
+            sub_escaped = _escape_drawtext(chunk)
+            filters.append(
+                f"drawtext=text='{sub_escaped}':fontcolor=yellow:fontsize=42:"
+                "x=(w-text_w)/2:y=h-275:box=0:"
+                f"enable='between(t,{start_t:.2f},{end_t:.2f})'"
+            )
+
+    _run(
+        [
+            "ffmpeg",
+            "-y",
+            "-i",
+            str(merged_video),
+            "-i",
+            str(audio_path),
+            "-vf",
+            ",".join(filters),
+            "-map",
+            "0:v:0",
+            "-map",
+            "1:a:0",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "fast",
+            "-crf",
+            "22",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "192k",
+            "-shortest",
+            "-movflags",
+            "+faststart",
+            str(out_mp4),
+        ],
+        timeout=600,
+    )
+    return out_mp4
+
+
+def render_long_video(
+    clip_paths: list[Path],
+    audio_path: Path,
+    hook_title: str,
+    out_mp4: Path,
+    work_dir: Path,
+) -> Path:
+    merged_video, _ = _build_concat_video(
+        clip_paths=clip_paths,
+        audio_path=audio_path,
+        work_dir=work_dir,
+        width=1920,
+        height=1080,
+        min_clip_sec=10.0,
+        bg_color="0x111827",
+        timeout=1800,
+    )
+
+    title_escaped = _escape_drawtext(hook_title or "Human Decoder")
     vf_filter = (
-        "drawbox=x=0:y=120:w=iw:h=220:color=black@0.55:t=fill,"
-        f"drawtext=text='{hook_escaped}':fontcolor=white:fontsize=54:"
-        "x=(w-text_w)/2:y=195:box=0"
+        "drawbox=x=0:y=40:w=iw:h=110:color=black@0.45:t=fill,"
+        f"drawtext=text='{title_escaped}':fontcolor=white:fontsize=40:"
+        "x=60:y=75:box=0"
     )
 
     _run(
@@ -217,9 +345,9 @@ def render_vertical_reel(
             "-c:v",
             "libx264",
             "-preset",
-            "fast",
+            "veryfast",
             "-crf",
-            "22",
+            "24",
             "-c:a",
             "aac",
             "-b:a",
@@ -228,7 +356,8 @@ def render_vertical_reel(
             "-movflags",
             "+faststart",
             str(out_mp4),
-        ]
+        ],
+        timeout=1800,
     )
     return out_mp4
 
@@ -267,7 +396,6 @@ def upload_video_to_github_release(
 
     asset_name = f"{video_id}.mp4"
 
-    # Replace existing asset with the same video_id so re-runs stay idempotent.
     assets_resp = requests.get(
         f"{base_url}/{release_id}/assets", headers=headers, timeout=30
     )
@@ -290,11 +418,13 @@ def upload_video_to_github_release(
             },
             params={"name": asset_name},
             data=fh,
-            timeout=300,
+            timeout=600,
         )
     up_resp.raise_for_status()
     asset_info = up_resp.json()
     download_url = asset_info.get("browser_download_url")
     if not download_url:
-        raise RuntimeError(f"Release upload succeeded without browser_download_url: {json.dumps(asset_info)}")
+        raise RuntimeError(
+            f"Release upload succeeded without browser_download_url: {json.dumps(asset_info)}"
+        )
     return download_url
