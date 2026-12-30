@@ -31,10 +31,27 @@ def _probe_duration(media_path: Path) -> float:
     return max(float(out or 15.0), 1.0)
 
 
+def _prep_narration_text(text: str) -> str:
+    cleaned = re.sub(r"\s+", " ", (text or "Human Decoder").strip())
+    # Lightly normalize ellipsis and hyphenated pauses so Edge-TTS breathes naturally.
+    cleaned = re.sub(r"\.{2,}", "...", cleaned)
+    return cleaned
+
+
 async def _synth_tts_with_timings(
-    text: str, voice: str, out_mp3: Path, rate: str = "-6%"
+    text: str,
+    voice: str,
+    out_mp3: Path,
+    rate: str = "-8%",
+    pitch: str = "-2Hz",
 ) -> list[dict]:
-    communicate = edge_tts.Communicate(text=text, voice=voice, rate=rate)
+    prepared = _prep_narration_text(text)
+    communicate = edge_tts.Communicate(
+        text=prepared,
+        voice=voice,
+        rate=rate,
+        pitch=pitch,
+    )
     word_events: list[dict] = []
 
     with open(out_mp3, "wb") as audio_fh:
@@ -155,16 +172,17 @@ def synthesize_voiceover(
     cues_out: Path | None = None,
     max_words: int = 4,
     wrap_width: int = 24,
-    rate: str = "-6%",
+    rate: str = "-8%",
+    pitch: str = "-2Hz",
 ) -> float:
-    text = (script_body or "Human Decoder").strip()
+    text = _prep_narration_text(script_body)
     provider = os.environ.get("TTS_PROVIDER", "auto").strip().lower()
     cues: list[dict] = []
 
     if provider in ("auto", "edge"):
         try:
             words = asyncio.run(
-                _synth_tts_with_timings(text, voice, out_mp3, rate=rate)
+                _synth_tts_with_timings(text, voice, out_mp3, rate=rate, pitch=pitch)
             )
             duration = _probe_duration(out_mp3)
             cues = _build_timed_cues_from_words(
@@ -235,7 +253,7 @@ def mix_ambient_bed(
     out_mp3: Path,
     work_dir: Path,
     music_path: str | Path | None = None,
-    volume: float = 0.08,
+    volume: float = 0.07,
 ) -> Path:
     src = Path(music_path).expanduser() if music_path else None
     if not src or not src.exists() or not src.is_file():
