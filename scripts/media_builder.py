@@ -74,7 +74,8 @@ def _build_timed_cues_from_words(
 
         hit_sentence_end = bool(re.search(r"[.!?][\"')\]]*$", token))
         hit_clause_end = len(current) >= 4 and bool(
-            re.search(r"[,;:][\"')\]]*$", token)
+    re.search(r"[,;:][\"')\]]*$", token)
+)
         hit_pause = len(current) >= 2 and gap >= 0.45
         hit_cap = len(current) >= max_words
 
