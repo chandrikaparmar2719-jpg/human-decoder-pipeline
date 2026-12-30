@@ -2,9 +2,19 @@ import json
 import os
 import sys
 from datetime import datetime, timezone
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
 import gspread
 import requests
 from google.oauth2.service_account import Credentials
+
+from media_builder import (
+    download_clips,
+    render_vertical_reel,
+    synthesize_voiceover,
+    upload_video_to_github_release,
+)
 
 SCOPES = ["https://www.googleapis.com/auth/spreadsheets"]
 
@@ -42,7 +52,9 @@ def search_pixabay_videos(api_key: str, query: str) -> list[str]:
     return urls
 
 
-def refresh_youtube_access_token(client_id: str, client_secret: str, refresh_token: str) -> str:
+def refresh_youtube_access_token(
+    client_id: str, client_secret: str, refresh_token: str
+) -> str:
     resp = requests.post(
         "https://oauth2.googleapis.com/token",
         data={
@@ -86,6 +98,9 @@ def main() -> int:
     fb_page_id = require_env("FB_PAGE_ID")
     fb_page_token = require_env("FB_PAGE_ACCESS_TOKEN")
     ig_user_id = require_env("IG_USER_ID")
+    gh_repo = require_env("GITHUB_REPOSITORY")
+    gh_token = require_env("GITHUB_TOKEN")
+    tts_voice = os.environ.get("TTS_VOICE", "en-IN-PrabhatNeural").strip()
     publish_live = os.environ.get("PUBLISH_LIVE", "false").lower() == "true"
 
     gc = get_sheets_client()
@@ -106,32 +121,59 @@ def main() -> int:
         print("No PENDING rows found in Planner.")
         return 0
 
-    yt_access_token = refresh_youtube_access_token(yt_client_id, yt_client_secret, yt_refresh_token)
+    yt_access_token = refresh_youtube_access_token(
+        yt_client_id, yt_client_secret, yt_refresh_token
+    )
     meta_info = verify_meta_targets(fb_page_id, fb_page_token, ig_user_id)
-    print("Verified YouTube OAuth refresh and Meta targets:", meta_info["ig"].get("username"))
+    print(
+        "Verified YouTube OAuth refresh and Meta targets:",
+        meta_info["ig"].get("username"),
+    )
 
     now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%d")
 
     for row_num, row in pending_rows:
-        video_id = str(row.get("video_id", f"ROW-{row_num}"))
-        keywords = str(row.get("pixabay_keywords", "psychology"))
+        video_id = str(row.get("video_id", f"ROW-{row_num}")).strip()
+        keywords = str(row.get("pixabay_keywords", "psychology")).strip()
+        script_text = str(
+            row.get("script_body") or row.get("hook_title") or ""
+        ).strip()
+        hook_title = str(row.get("hook_title") or video_id).strip()
+
         try:
             clips = search_pixabay_videos(pixabay_key, keywords)
             print(f"{video_id}: found {len(clips)} Pixabay clip(s)")
 
+            with TemporaryDirectory() as tmp:
+                work_dir = Path(tmp)
+                audio_path = work_dir / "voiceover.mp3"
+                out_mp4 = work_dir / f"{video_id}.mp4"
+
+                duration = synthesize_voiceover(script_text, audio_path, tts_voice)
+                downloaded = download_clips(clips, work_dir, limit=3)
+                render_vertical_reel(
+                    downloaded, audio_path, hook_title, out_mp4, work_dir
+                )
+                media_url = upload_video_to_github_release(
+                    out_mp4, video_id, gh_repo, gh_token
+                )
+
+            print(f"{video_id}: hosted reel URL -> {media_url} ({duration:.1f}s)")
+
             if not publish_live:
-                planner.update_cell(row_num, status_col, "DRY_RUN_OK")
+                planner.update_cell(row_num, status_col, "RENDERED_DRY_RUN")
                 analytics.append_row([
                     now_iso,
                     video_id,
-                    "pipeline_check",
+                    "media_release",
                     0,
                     0,
                     0,
                     0,
-                    f"Verified APIs; {len(clips)} Pixabay candidates; yt_token_ok={bool(yt_access_token)}",
+                    f"duration={duration:.1f}s; url={media_url}; yt_token_ok={bool(yt_access_token)}",
                 ])
             else:
+                # Hook YouTube Shorts, Facebook Reels, and Instagram Reels uploaders here.
                 planner.update_cell(row_num, status_col, "READY_FOR_MEDIA")
         except Exception as exc:
             planner.update_cell(row_num, status_col, "FAILED")
