@@ -44,6 +44,7 @@ jobs:
           IG_USER_ID: ${{ secrets.IG_USER_ID }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GITHUB_REPOSITORY: ${{ github.repository }}
-          TTS_VOICE: "en-IN-PrabhatNeural"
-          PUBLISH_LIVE: ${{ inputs.publish_live || 'false' }}
+          TTS_VOICE: ${{ vars.TTS_VOICE || 'en-US-AndrewMultilingualNeural' }}
+          TTS_RATE: ${{ vars.TTS_RATE || '-6%' }}
+          PUBLISH_LIVE: ${{ (github.event_name == 'schedule' && 'true') || inputs.publish_live || 'false' }}
         run: python scripts/pipeline.py
