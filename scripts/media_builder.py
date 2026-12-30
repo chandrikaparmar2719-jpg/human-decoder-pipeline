@@ -7,6 +7,7 @@ import textwrap
 from pathlib import Path
 import edge_tts
 import requests
+from PIL import Image, ImageDraw, ImageFont
 
 
 def _run(cmd: list[str], timeout: int = 900) -> None:
@@ -31,9 +32,9 @@ def _probe_duration(media_path: Path) -> float:
 
 
 async def _synth_tts_with_timings(
-    text: str, voice: str, out_mp3: Path
+    text: str, voice: str, out_mp3: Path, rate: str = "-6%"
 ) -> list[dict]:
-    communicate = edge_tts.Communicate(text=text, voice=voice)
+    communicate = edge_tts.Communicate(text=text, voice=voice, rate=rate)
     word_events: list[dict] = []
 
     with open(out_mp3, "wb") as audio_fh:
@@ -74,7 +75,6 @@ def _build_timed_cues_from_words(
         hit_sentence_end = bool(re.search(r"[.!?][\"')\]]*$", token))
         hit_clause_end = len(current) >= 4 and bool(
             re.search(r"[,;:][\"')\]]*$", token)
-        )
         hit_pause = len(current) >= 2 and gap >= 0.45
         hit_cap = len(current) >= max_words
 
@@ -154,6 +154,7 @@ def synthesize_voiceover(
     cues_out: Path | None = None,
     max_words: int = 4,
     wrap_width: int = 24,
+    rate: str = "-6%",
 ) -> float:
     text = (script_body or "Human Decoder").strip()
     provider = os.environ.get("TTS_PROVIDER", "auto").strip().lower()
@@ -161,7 +162,9 @@ def synthesize_voiceover(
 
     if provider in ("auto", "edge"):
         try:
-            words = asyncio.run(_synth_tts_with_timings(text, voice, out_mp3))
+            words = asyncio.run(
+                _synth_tts_with_timings(text, voice, out_mp3, rate=rate)
+            )
             duration = _probe_duration(out_mp3)
             cues = _build_timed_cues_from_words(
                 words, duration, max_words=max_words, wrap_width=wrap_width
@@ -533,12 +536,77 @@ def render_long_video(
     return out_mp4
 
 
+def generate_thumbnail(
+    video_path: Path,
+    title_text: str,
+    out_jpg: Path,
+    work_dir: Path,
+    seek_sec: float = 3.0,
+) -> Path:
+    raw_frame = work_dir / f"thumb_raw_{out_jpg.stem}.jpg"
+    _run(
+        [
+            "ffmpeg",
+            "-y",
+            "-ss",
+            f"{max(seek_sec, 0.0):.2f}",
+            "-i",
+            str(video_path),
+            "-frames:v",
+            "1",
+            "-vf",
+            "scale=1280:720:force_original_aspect_ratio=increase,crop=1280:720",
+            str(raw_frame),
+        ],
+        timeout=120,
+    )
+
+    base = Image.open(raw_frame).convert("RGBA")
+    width, height = base.size
+
+    overlay = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+    draw_ov = ImageDraw.Draw(overlay)
+    scrim_end = int(width * 0.72)
+    for x in range(scrim_end):
+        alpha = int(215 * (1.0 - (x / scrim_end) ** 1.4))
+        draw_ov.line([(x, 0), (x, height)], fill=(10, 14, 24, alpha))
+    combined = Image.alpha_composite(base, overlay)
+
+    draw = ImageDraw.Draw(combined)
+    font_path = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
+    try:
+        font = ImageFont.truetype(font_path, 76)
+    except OSError:
+        font = ImageFont.load_default()
+
+    cleaned = re.sub(r"\s+", " ", (title_text or "Human Decoder").strip()).upper()
+    words = cleaned.split()
+    short_title = " ".join(words[:7])
+    lines = textwrap.wrap(short_title, width=14)[:3]
+
+    line_height = 92
+    total_text_h = len(lines) * line_height
+    start_y = max((height - total_text_h) // 2, 60)
+    start_x = 72
+
+    for idx, line in enumerate(lines):
+        y = start_y + idx * line_height
+        color = (255, 224, 60, 255) if idx == len(lines) - 1 else (255, 255, 255, 255)
+        draw.text((start_x + 3, y + 3), line, font=font, fill=(0, 0, 0, 180))
+        draw.text((start_x, y), line, font=font, fill=color)
+
+    combined.convert("RGB").save(out_jpg, format="JPEG", quality=90, optimize=True)
+    return out_jpg
+
+
 def upload_video_to_github_release(
     mp4_path: Path,
     video_id: str,
     repo: str,
     token: str,
     tag: str = "media-renders",
+    content_type: str = "video/mp4",
+    asset_name: str | None = None,
 ) -> str:
     headers = {
         "Authorization": f"Bearer {token}",
@@ -565,14 +633,14 @@ def upload_video_to_github_release(
     release_id = release_data["id"]
     upload_url = release_data["upload_url"].split("{", 1)[0]
 
-    asset_name = f"{video_id}.mp4"
+    final_name = asset_name or f"{video_id}.mp4"
 
     assets_resp = requests.get(
         f"{base_url}/{release_id}/assets", headers=headers, timeout=30
     )
     assets_resp.raise_for_status()
     for asset in assets_resp.json():
-        if asset.get("name") == asset_name:
+        if asset.get("name") == final_name:
             requests.delete(
                 f"https://api.github.com/repos/{repo}/releases/assets/{asset['id']}",
                 headers=headers,
@@ -585,9 +653,9 @@ def upload_video_to_github_release(
             headers={
                 "Authorization": f"Bearer {token}",
                 "Accept": "application/vnd.github+json",
-                "Content-Type": "video/mp4",
+                "Content-Type": content_type,
             },
-            params={"name": asset_name},
+            params={"name": final_name},
             data=fh,
             timeout=600,
         )
