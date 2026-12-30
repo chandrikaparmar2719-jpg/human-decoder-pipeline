@@ -320,3 +320,283 @@ def _build_concat_video(
                 "-f",
                 "lavfi",
                 "-i",
+                f"color=c={bg_color}:s={width}x{height}:d={duration:.2f}:r=30",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "veryfast",
+                "-crf",
+                "23",
+                "-pix_fmt",
+                "yuv420p",
+                str(bg),
+            ],
+            timeout=timeout,
+        )
+        normalized.append(bg)
+
+    concat_list = work_dir / "inputs.txt"
+    concat_list.write_text(
+        "\n".join(f"file '{p.resolve()}'" for p in normalized) + "\n",
+        encoding="utf-8",
+    )
+
+    merged_video = work_dir / "merged_video.mp4"
+    _run(
+        [
+            "ffmpeg",
+            "-y",
+            "-f",
+            "concat",
+            "-safe",
+            "0",
+            "-i",
+            str(concat_list),
+            "-t",
+            f"{duration:.2f}",
+            "-c:v",
+            "copy",
+            str(merged_video),
+        ],
+        timeout=timeout,
+    )
+    return merged_video, duration
+
+
+def render_vertical_reel(
+    clip_paths: list[Path],
+    audio_path: Path,
+    hook_title: str,
+    out_mp4: Path,
+    work_dir: Path,
+    script_body: str = "",
+    cues_path: Path | None = None,
+) -> Path:
+    merged_video, duration = _build_concat_video(
+        clip_paths=clip_paths,
+        audio_path=audio_path,
+        work_dir=work_dir,
+        width=1080,
+        height=1920,
+        min_clip_sec=3.0,
+        bg_color="0x0f172a",
+        timeout=600,
+    )
+
+    hook_text = textwrap.fill(
+        re.sub(r"\s+", " ", (hook_title or "Human Decoder").strip()), width=24
+    )
+    hook_file = work_dir / "hook.txt"
+    hook_file.write_text(hook_text, encoding="utf-8")
+
+    filters = [
+        "drawbox=x=0:y=110:w=iw:h=250:color=black@0.55:t=fill",
+        (
+            f"drawtext=textfile='{_escape_filter_path(hook_file)}':"
+            "fontcolor=white:fontsize=50:line_spacing=12:"
+            "x=(w-text_w)/2:y=110+(250-text_h)/2:box=0"
+        ),
+    ]
+
+    cues: list[dict] = []
+    if cues_path and cues_path.exists():
+        cues = json.loads(cues_path.read_text(encoding="utf-8"))
+    if not cues:
+        cues = _build_fallback_cues(script_body, duration, max_words=4, wrap_width=24)
+
+    if cues:
+        filters.append("drawbox=x=0:y=ih-380:w=iw:h=240:color=black@0.6:t=fill")
+        for idx, cue in enumerate(cues):
+            cue_file = work_dir / f"cue_{idx}.txt"
+            cue_file.write_text(cue["text"], encoding="utf-8")
+            start_t = float(cue["start"])
+            end_t = float(cue["end"])
+            filters.append(
+                f"drawtext=textfile='{_escape_filter_path(cue_file)}':"
+                "fontcolor=yellow:fontsize=44:line_spacing=12:"
+                "x=(w-text_w)/2:y=(h-380)+(240-text_h)/2:box=0:"
+                f"enable='between(t,{start_t:.2f},{end_t:.2f})'"
+            )
+
+    _run(
+        [
+            "ffmpeg",
+            "-y",
+            "-i",
+            str(merged_video),
+            "-i",
+            str(audio_path),
+            "-vf",
+            ",".join(filters),
+            "-map",
+            "0:v:0",
+            "-map",
+            "1:a:0",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "fast",
+            "-crf",
+            "22",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "192k",
+            "-shortest",
+            "-movflags",
+            "+faststart",
+            str(out_mp4),
+        ],
+        timeout=600,
+    )
+    return out_mp4
+
+
+def render_long_video(
+    clip_paths: list[Path],
+    audio_path: Path,
+    hook_title: str,
+    out_mp4: Path,
+    work_dir: Path,
+    script_body: str = "",
+    cues_path: Path | None = None,
+) -> Path:
+    merged_video, duration = _build_concat_video(
+        clip_paths=clip_paths,
+        audio_path=audio_path,
+        work_dir=work_dir,
+        width=1920,
+        height=1080,
+        min_clip_sec=10.0,
+        bg_color="0x111827",
+        timeout=1800,
+    )
+
+    title_file = work_dir / "long_title.txt"
+    title_file.write_text(
+        re.sub(r"\s+", " ", (hook_title or "Human Decoder").strip()), encoding="utf-8"
+    )
+
+    cues: list[dict] = []
+    if cues_path and cues_path.exists():
+        cues = json.loads(cues_path.read_text(encoding="utf-8"))
+    if not cues:
+        cues = _build_fallback_cues(script_body, duration, max_words=8, wrap_width=52)
+
+    filters = [
+        "drawbox=x=0:y=40:w=iw:h=110:color=black@0.45:t=fill",
+        (
+            f"drawtext=textfile='{_escape_filter_path(title_file)}':"
+            "fontcolor=white:fontsize=40:x=60:y=75:box=0"
+        ),
+    ]
+
+    if cues:
+        srt_path = work_dir / "subs.srt"
+        _write_srt(cues, srt_path)
+        srt_escaped = _escape_filter_path(srt_path)
+        filters.append("drawbox=x=0:y=ih-190:w=iw:h=155:color=black@0.58:t=fill")
+        filters.append(
+            f"subtitles='{srt_escaped}':force_style='FontSize=24,PrimaryColour=&H0000FFFF,OutlineColour=&H00000000,BorderStyle=1,Outline=2,Alignment=2,MarginV=36'"
+        )
+
+    _run(
+        [
+            "ffmpeg",
+            "-y",
+            "-i",
+            str(merged_video),
+            "-i",
+            str(audio_path),
+            "-vf",
+            ",".join(filters),
+            "-map",
+            "0:v:0",
+            "-map",
+            "1:a:0",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "veryfast",
+            "-crf",
+            "24",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "192k",
+            "-shortest",
+            "-movflags",
+            "+faststart",
+            str(out_mp4),
+        ],
+        timeout=1800,
+    )
+    return out_mp4
+
+
+def upload_video_to_github_release(
+    mp4_path: Path,
+    video_id: str,
+    repo: str,
+    token: str,
+    tag: str = "media-renders",
+) -> str:
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+    }
+    base_url = f"https://api.github.com/repos/{repo}/releases"
+
+    rel_resp = requests.get(f"{base_url}/tags/{tag}", headers=headers, timeout=30)
+    if rel_resp.status_code == 404:
+        rel_resp = requests.post(
+            base_url,
+            headers=headers,
+            json={
+                "tag_name": tag,
+                "name": "Human Decoder Rendered Media",
+                "draft": False,
+                "prerelease": False,
+            },
+            timeout=30,
+        )
+    rel_resp.raise_for_status()
+    release_data = rel_resp.json()
+    release_id = release_data["id"]
+    upload_url = release_data["upload_url"].split("{", 1)[0]
+
+    asset_name = f"{video_id}.mp4"
+
+    assets_resp = requests.get(
+        f"{base_url}/{release_id}/assets", headers=headers, timeout=30
+    )
+    assets_resp.raise_for_status()
+    for asset in assets_resp.json():
+        if asset.get("name") == asset_name:
+            requests.delete(
+                f"https://api.github.com/repos/{repo}/releases/assets/{asset['id']}",
+                headers=headers,
+                timeout=30,
+            ).raise_for_status()
+
+    with open(mp4_path, "rb") as fh:
+        up_resp = requests.post(
+            upload_url,
+            headers={
+                "Authorization": f"Bearer {token}",
+                "Accept": "application/vnd.github+json",
+                "Content-Type": "video/mp4",
+            },
+            params={"name": asset_name},
+            data=fh,
+            timeout=600,
+        )
+    up_resp.raise_for_status()
+    asset_info = up_resp.json()
+    download_url = asset_info.get("browser_download_url")
+    if not download_url:
+        raise RuntimeError(
+            f"Release upload succeeded without browser_download_url: {json.dumps(asset_info)}"
+        )
+    return download_url
