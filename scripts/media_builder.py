@@ -30,19 +30,92 @@ def _probe_duration(media_path: Path) -> float:
     return max(float(out or 15.0), 1.0)
 
 
-async def _synth_tts(text: str, voice: str, out_mp3: Path) -> None:
+async def _synth_tts_with_timings(
+    text: str, voice: str, out_mp3: Path
+) -> list[dict]:
     communicate = edge_tts.Communicate(text=text, voice=voice)
-    await communicate.save(str(out_mp3))
+    word_events: list[dict] = []
+
+    with open(out_mp3, "wb") as audio_fh:
+        async for chunk in communicate.stream():
+            ctype = chunk.get("type")
+            if ctype == "audio":
+                audio_fh.write(chunk["data"])
+            elif ctype == "WordBoundary":
+                offset_sec = chunk["offset"] / 10_000_000.0
+                dur_sec = chunk["duration"] / 10_000_000.0
+                word_text = (chunk.get("text") or "").strip()
+                if word_text:
+                    word_events.append(
+                        {
+                            "text": word_text,
+                            "start": offset_sec,
+                            "end": offset_sec + max(dur_sec, 0.08),
+                        }
+                    )
+    return word_events
 
 
-def synthesize_voiceover(script_body: str, out_mp3: Path, voice: str) -> float:
+def _build_timed_cues_from_words(
+    words: list[dict], total_duration: float, max_words: int = 4
+) -> list[dict]:
+    if not words:
+        return []
+    cues: list[dict] = []
+    for i in range(0, len(words), max_words):
+        grp = words[i : i + max_words]
+        start_t = grp[0]["start"]
+        if i + max_words < len(words):
+            end_t = max(grp[-1]["end"], words[i + max_words]["start"])
+        else:
+            end_t = max(grp[-1]["end"], total_duration)
+        phrase = " ".join(w["text"] for w in grp)
+        wrapped = textwrap.fill(phrase, width=24)
+        cues.append({"start": start_t, "end": max(end_t, start_t + 0.25), "text": wrapped})
+    return cues
+
+
+def _build_fallback_cues(script_body: str, total_duration: float) -> list[dict]:
+    cleaned = re.sub(r"\s+", " ", (script_body or "").strip())
+    if not cleaned:
+        return []
+    words = cleaned.split()
+    groups = [words[i : i + 4] for i in range(0, len(words), 4)]
+    weights = [max(sum(len(w) for w in g), 1) for g in groups]
+    total_w = sum(weights)
+
+    cues: list[dict] = []
+    cursor = 0.0
+    for idx, (grp, w) in enumerate(zip(groups, weights)):
+        seg_dur = total_duration * (w / total_w)
+        start_t = cursor
+        end_t = total_duration if idx == len(groups) - 1 else cursor + seg_dur
+        cursor = end_t
+        wrapped = textwrap.fill(" ".join(grp), width=24)
+        cues.append({"start": start_t, "end": max(end_t, start_t + 0.25), "text": wrapped})
+    return cues
+
+
+def synthesize_voiceover(
+    script_body: str,
+    out_mp3: Path,
+    voice: str,
+    cues_out: Path | None = None,
+) -> float:
     text = (script_body or "Human Decoder").strip()
     provider = os.environ.get("TTS_PROVIDER", "auto").strip().lower()
+    cues: list[dict] = []
 
     if provider in ("auto", "edge"):
         try:
-            asyncio.run(_synth_tts(text, voice, out_mp3))
-            return _probe_duration(out_mp3)
+            words = asyncio.run(_synth_tts_with_timings(text, voice, out_mp3))
+            duration = _probe_duration(out_mp3)
+            cues = _build_timed_cues_from_words(words, duration, max_words=4)
+            if not cues:
+                cues = _build_fallback_cues(text, duration)
+            if cues_out:
+                cues_out.write_text(json.dumps(cues), encoding="utf-8")
+            return duration
         except Exception as exc:
             print(f"edge-tts failed ({exc}); trying gTTS fallback")
             if provider == "edge":
@@ -60,7 +133,11 @@ def synthesize_voiceover(script_body: str, out_mp3: Path, voice: str) -> float:
             )
             tts = gTTS(text=text, lang=lang, tld=tld)
             tts.save(str(out_mp3))
-            return _probe_duration(out_mp3)
+            duration = _probe_duration(out_mp3)
+            cues = _build_fallback_cues(text, duration)
+            if cues_out:
+                cues_out.write_text(json.dumps(cues), encoding="utf-8")
+            return duration
         except Exception as exc:
             print(f"gTTS failed ({exc}); falling back to silent audio")
             if provider == "gtts":
@@ -81,7 +158,11 @@ def synthesize_voiceover(script_body: str, out_mp3: Path, voice: str) -> float:
             str(out_mp3),
         ]
     )
-    return _probe_duration(out_mp3)
+    duration = _probe_duration(out_mp3)
+    cues = _build_fallback_cues(text, duration)
+    if cues_out:
+        cues_out.write_text(json.dumps(cues), encoding="utf-8")
+    return duration
 
 
 def download_clips(urls: list[str], work_dir: Path, limit: int = 3) -> list[Path]:
@@ -98,6 +179,11 @@ def download_clips(urls: list[str], work_dir: Path, limit: int = 3) -> list[Path
     return downloaded
 
 
+def _escape_filter_path(path: Path) -> str:
+    s = str(path.resolve())
+    return s.replace("\\", "/").replace(":", "\\:").replace("'", "\\'")
+
+
 def _escape_drawtext(text: str) -> str:
     return (
         text.replace("\\", "\\\\")
@@ -106,27 +192,6 @@ def _escape_drawtext(text: str) -> str:
         .replace("%", "\\%")
         .strip()
     )
-
-
-def _wrap_text(text: str, width: int, max_lines: int | None = None) -> str:
-    lines = textwrap.wrap(re.sub(r"\s+", " ", (text or "").strip()), width=width)
-    if max_lines and len(lines) > max_lines:
-        lines = lines[:max_lines]
-    return "\n".join(lines)
-
-
-def _split_subtitle_chunks(
-    script_body: str, max_chars_per_line: int = 26, max_lines: int = 2
-) -> list[str]:
-    cleaned = re.sub(r"\s+", " ", (script_body or "").strip())
-    if not cleaned:
-        return []
-
-    wrapped_lines = textwrap.wrap(cleaned, width=max_chars_per_line)
-    chunks: list[str] = []
-    for i in range(0, len(wrapped_lines), max_lines):
-        chunks.append("\n".join(wrapped_lines[i : i + max_lines]))
-    return chunks
 
 
 def _build_concat_video(
@@ -234,6 +299,7 @@ def render_vertical_reel(
     out_mp4: Path,
     work_dir: Path,
     script_body: str = "",
+    cues_path: Path | None = None,
 ) -> Path:
     merged_video, duration = _build_concat_video(
         clip_paths=clip_paths,
@@ -246,27 +312,38 @@ def render_vertical_reel(
         timeout=600,
     )
 
-    hook_wrapped = _wrap_text(hook_title or "Human Decoder", width=24, max_lines=2)
-    hook_escaped = _escape_drawtext(hook_wrapped)
+    hook_text = textwrap.fill(
+        re.sub(r"\s+", " ", (hook_title or "Human Decoder").strip()), width=24
+    )
+    hook_file = work_dir / "hook.txt"
+    hook_file.write_text(hook_text, encoding="utf-8")
+
     filters = [
         "drawbox=x=0:y=110:w=iw:h=250:color=black@0.55:t=fill",
         (
-            f"drawtext=text='{hook_escaped}':fontcolor=white:fontsize=50:"
-            "line_spacing=12:x=(w-text_w)/2:y=110+(250-text_h)/2:box=0"
+            f"drawtext=textfile='{_escape_filter_path(hook_file)}':"
+            "fontcolor=white:fontsize=50:line_spacing=12:"
+            "x=(w-text_w)/2:y=110+(250-text_h)/2:box=0"
         ),
     ]
 
-    chunks = _split_subtitle_chunks(script_body, max_chars_per_line=26, max_lines=2)
-    if chunks:
-        seg_dur = duration / len(chunks)
+    cues: list[dict] = []
+    if cues_path and cues_path.exists():
+        cues = json.loads(cues_path.read_text(encoding="utf-8"))
+    if not cues:
+        cues = _build_fallback_cues(script_body, duration)
+
+    if cues:
         filters.append("drawbox=x=0:y=ih-380:w=iw:h=240:color=black@0.6:t=fill")
-        for idx, chunk in enumerate(chunks):
-            start_t = idx * seg_dur
-            end_t = duration if idx == len(chunks) - 1 else (idx + 1) * seg_dur
-            sub_escaped = _escape_drawtext(chunk)
+        for idx, cue in enumerate(cues):
+            cue_file = work_dir / f"cue_{idx}.txt"
+            cue_file.write_text(cue["text"], encoding="utf-8")
+            start_t = float(cue["start"])
+            end_t = float(cue["end"])
             filters.append(
-                f"drawtext=text='{sub_escaped}':fontcolor=yellow:fontsize=38:"
-                "line_spacing=12:x=(w-text_w)/2:y=(h-380)+(240-text_h)/2:box=0:"
+                f"drawtext=textfile='{_escape_filter_path(cue_file)}':"
+                "fontcolor=yellow:fontsize=44:line_spacing=12:"
+                "x=(w-text_w)/2:y=(h-380)+(240-text_h)/2:box=0:"
                 f"enable='between(t,{start_t:.2f},{end_t:.2f})'"
             )
 
@@ -322,11 +399,14 @@ def render_long_video(
         timeout=1800,
     )
 
-    title_escaped = _escape_drawtext(hook_title or "Human Decoder")
+    title_file = work_dir / "long_title.txt"
+    title_file.write_text(
+        re.sub(r"\s+", " ", (hook_title or "Human Decoder").strip()), encoding="utf-8"
+    )
     vf_filter = (
         "drawbox=x=0:y=40:w=iw:h=110:color=black@0.45:t=fill,"
-        f"drawtext=text='{title_escaped}':fontcolor=white:fontsize=40:"
-        "x=60:y=75:box=0"
+        f"drawtext=textfile='{_escape_filter_path(title_file)}':"
+        "fontcolor=white:fontsize=40:x=60:y=75:box=0"
     )
 
     _run(
