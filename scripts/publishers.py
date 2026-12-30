@@ -23,7 +23,7 @@ def upload_to_youtube(
             "title": final_title,
             "description": final_desc[:5000],
             "tags": tags,
-            "categoryId": "27",  # Education
+            "categoryId": "27",
         },
         "status": {
             "privacyStatus": "public",
@@ -59,7 +59,11 @@ def upload_to_youtube(
     video_id = up_resp.json().get("id")
     if not video_id:
         raise RuntimeError(f"YouTube upload succeeded without video id: {up_resp.text}")
-    return f"https://youtube.com/shorts/{video_id}" if is_short else f"https://youtu.be/{video_id}"
+    return (
+        f"https://youtube.com/shorts/{video_id}"
+        if is_short
+        else f"https://youtu.be/{video_id}"
+    )
 
 
 def upload_to_facebook_reel(
@@ -114,6 +118,15 @@ def upload_to_instagram_reel(
     video_url: str,
     caption: str,
 ) -> str:
+    # Probe accessibility first so private-repo/auth blocks fail loudly with context.
+    probe = requests.head(video_url, allow_redirects=True, timeout=30)
+    if probe.status_code >= 400:
+        raise RuntimeError(
+            f"IG video_url is not publicly reachable (HTTP {probe.status_code}): {video_url}"
+        )
+
+    time.sleep(5)
+
     create_resp = requests.post(
         f"https://graph.facebook.com/v21.0/{ig_user_id}/media",
         data={
@@ -131,22 +144,28 @@ def upload_to_instagram_reel(
         raise RuntimeError(f"IG container creation failed: {create_resp.text}")
 
     status_code = ""
-    for _ in range(30):
+    last_payload: dict = {}
+    for _ in range(36):
         time.sleep(10)
         status_resp = requests.get(
             f"https://graph.facebook.com/v21.0/{creation_id}",
-            params={"fields": "status_code", "access_token": page_token},
+            params={"fields": "status,status_code", "access_token": page_token},
             timeout=30,
         )
         status_resp.raise_for_status()
-        status_code = str(status_resp.json().get("status_code", "")).upper()
+        last_payload = status_resp.json()
+        status_code = str(last_payload.get("status_code", "")).upper()
         if status_code == "FINISHED":
             break
         if status_code == "ERROR":
-            raise RuntimeError(f"IG media container errored: {status_resp.text}")
+            raise RuntimeError(
+                f"IG media container errored: {json.dumps(last_payload)}"
+            )
 
     if status_code != "FINISHED":
-        raise RuntimeError(f"IG media container timed out (last status={status_code})")
+        raise RuntimeError(
+            f"IG media container timed out: {json.dumps(last_payload)}"
+        )
 
     pub_resp = requests.post(
         f"https://graph.facebook.com/v21.0/{ig_user_id}/media_publish",
