@@ -175,3 +175,26 @@ def upload_to_instagram_reel(
     pub_resp.raise_for_status()
     media_id = pub_resp.json().get("id") or creation_id
     return f"https://www.instagram.com/reel/{media_id}/"
+def upload_youtube_thumbnail(
+    youtube_url_or_id: str,
+    thumb_path: Path,
+    access_token: str,
+) -> None:
+    vid = youtube_url_or_id.strip()
+    if "v=" in vid:
+        vid = vid.split("v=", 1)[1].split("&", 1)[0]
+    elif "/" in vid:
+        vid = vid.rstrip("/").split("/")[-1]
+
+    with open(thumb_path, "rb") as fh:
+        resp = requests.post(
+            "https://www.googleapis.com/upload/youtube/v3/thumbnails/set",
+            params={"videoId": vid, "uploadType": "media"},
+            headers={
+                "Authorization": f"Bearer {access_token}",
+                "Content-Type": "image/jpeg",
+            },
+            data=fh,
+            timeout=60,
+        )
+    resp.raise_for_status()
