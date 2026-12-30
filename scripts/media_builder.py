@@ -495,9 +495,8 @@ def render_long_video(
         srt_path = work_dir / "subs.srt"
         _write_srt(cues, srt_path)
         srt_escaped = _escape_filter_path(srt_path)
-        filters.append("drawbox=x=0:y=ih-190:w=iw:h=155:color=black@0.58:t=fill")
         filters.append(
-            f"subtitles='{srt_escaped}':force_style='FontSize=24,PrimaryColour=&H0000FFFF,OutlineColour=&H00000000,BorderStyle=1,Outline=2,Alignment=2,MarginV=36'"
+            f"subtitles='{srt_escaped}':force_style='PlayResX=1920,PlayResY=1080,FontSize=44,PrimaryColour=&H0000FFFF,BackColour=&H99000000,OutlineColour=&H00000000,BorderStyle=4,Outline=0,Shadow=0,Alignment=2,MarginV=56'"
         )
 
     _run(
