@@ -164,6 +164,8 @@ def main() -> int:
             row.get("ig_fb_caption") or f"{hook_title}\n\n{script_text}".strip()
         ).strip()
         clip_limit = 6 if media_format == "long" else 3
+        cue_max_words = 8 if media_format == "long" else 4
+        cue_wrap_width = 52 if media_format == "long" else 24
 
         try:
             clips = search_pixabay_videos(pixabay_key, keywords, limit=clip_limit)
@@ -176,13 +178,30 @@ def main() -> int:
                 out_mp4 = work_dir / f"{video_id}.mp4"
 
                 duration = synthesize_voiceover(
-                    script_text, audio_path, tts_voice, cues_out=cues_path
+                    script_text,
+                    audio_path,
+                    tts_voice,
+                    cues_out=cues_path,
+                    max_words=cue_max_words,
+                    wrap_width=cue_wrap_width,
                 )
+                cue_count = (
+                    len(json.loads(cues_path.read_text(encoding="utf-8")))
+                    if cues_path.exists()
+                    else 0
+                )
+                print(f"{video_id}: duration={duration:.1f}s, cue_count={cue_count}")
                 downloaded = download_clips(clips, work_dir, limit=clip_limit)
 
                 if media_format == "long":
                     render_long_video(
-                        downloaded, audio_path, hook_title, out_mp4, work_dir
+                        downloaded,
+                        audio_path,
+                        hook_title,
+                        out_mp4,
+                        work_dir,
+                        script_body=script_text,
+                        cues_path=cues_path,
                     )
                 else:
                     render_vertical_reel(
