@@ -34,8 +34,51 @@ async def _synth_tts(text: str, voice: str, out_mp3: Path) -> None:
 
 
 def synthesize_voiceover(script_body: str, out_mp3: Path, voice: str) -> float:
-    _synth_coro = _synth_tts(script_body.strip(), voice, out_mp3)
-    asyncio.run(_synth_coro)
+    text = (script_body or "Human Decoder").strip()
+    provider = os.environ.get("TTS_PROVIDER", "auto").strip().lower()
+
+    if provider in ("auto", "edge"):
+        try:
+            asyncio.run(_synth_tts(text, voice, out_mp3))
+            return _probe_duration(out_mp3)
+        except Exception as exc:
+            print(f"edge-tts failed ({exc}); trying gTTS fallback")
+            if provider == "edge":
+                raise
+
+    if provider in ("auto", "gtts"):
+        try:
+            from gtts import gTTS
+
+            lang = "hi" if voice.lower().startswith("hi-") else "en"
+            tld = (
+                "co.in"
+                if voice.lower().endswith("inneural") or "-in-" in voice.lower()
+                else "com"
+            )
+            tts = gTTS(text=text, lang=lang, tld=tld)
+            tts.save(str(out_mp3))
+            return _probe_duration(out_mp3)
+        except Exception as exc:
+            print(f"gTTS failed ({exc}); falling back to silent audio")
+            if provider == "gtts":
+                raise
+
+    _run(
+        [
+            "ffmpeg",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "anullsrc=r=44100:cl=mono",
+            "-t",
+            "15",
+            "-q:a",
+            "9",
+            str(out_mp3),
+        ]
+    )
     return _probe_duration(out_mp3)
 
 
