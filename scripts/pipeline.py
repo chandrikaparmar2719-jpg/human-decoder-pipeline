@@ -152,7 +152,12 @@ def main() -> int:
                 duration = synthesize_voiceover(script_text, audio_path, tts_voice)
                 downloaded = download_clips(clips, work_dir, limit=3)
                 render_vertical_reel(
-                    downloaded, audio_path, hook_title, out_mp4, work_dir
+                    downloaded,
+                    audio_path,
+                    hook_title,
+                    out_mp4,
+                    work_dir,
+                    script_body=script_text,
                 )
                 media_url = upload_video_to_github_release(
                     out_mp4, video_id, gh_repo, gh_token
