@@ -3,6 +3,7 @@ import json
 import os
 import re
 import subprocess
+import textwrap
 from pathlib import Path
 import edge_tts
 import requests
@@ -102,30 +103,29 @@ def _escape_drawtext(text: str) -> str:
         text.replace("\\", "\\\\")
         .replace(":", "\\:")
         .replace("'", "\\'")
-        .replace("\n", " ")
+        .replace("%", "\\%")
         .strip()
     )
 
 
-def _split_subtitle_chunks(script_body: str, max_chars: int = 68) -> list[str]:
+def _wrap_text(text: str, width: int, max_lines: int | None = None) -> str:
+    lines = textwrap.wrap(re.sub(r"\s+", " ", (text or "").strip()), width=width)
+    if max_lines and len(lines) > max_lines:
+        lines = lines[:max_lines]
+    return "\n".join(lines)
+
+
+def _split_subtitle_chunks(
+    script_body: str, max_chars_per_line: int = 26, max_lines: int = 2
+) -> list[str]:
     cleaned = re.sub(r"\s+", " ", (script_body or "").strip())
     if not cleaned:
         return []
-    sentences = re.split(r"(?<=[.!?])\s+", cleaned)
+
+    wrapped_lines = textwrap.wrap(cleaned, width=max_chars_per_line)
     chunks: list[str] = []
-    for sentence in sentences:
-        words = sentence.split()
-        current = ""
-        for word in words:
-            candidate = f"{current} {word}".strip() if current else word
-            if len(candidate) <= max_chars:
-                current = candidate
-            else:
-                if current:
-                    chunks.append(current)
-                current = word
-        if current:
-            chunks.append(current)
+    for i in range(0, len(wrapped_lines), max_lines):
+        chunks.append("\n".join(wrapped_lines[i : i + max_lines]))
     return chunks
 
 
@@ -246,26 +246,27 @@ def render_vertical_reel(
         timeout=600,
     )
 
-    hook_escaped = _escape_drawtext(hook_title or "Human Decoder")
+    hook_wrapped = _wrap_text(hook_title or "Human Decoder", width=24, max_lines=2)
+    hook_escaped = _escape_drawtext(hook_wrapped)
     filters = [
-        "drawbox=x=0:y=120:w=iw:h=220:color=black@0.55:t=fill",
+        "drawbox=x=0:y=110:w=iw:h=250:color=black@0.55:t=fill",
         (
-            f"drawtext=text='{hook_escaped}':fontcolor=white:fontsize=54:"
-            "x=(w-text_w)/2:y=195:box=0"
+            f"drawtext=text='{hook_escaped}':fontcolor=white:fontsize=50:"
+            "line_spacing=12:x=(w-text_w)/2:y=110+(250-text_h)/2:box=0"
         ),
     ]
 
-    chunks = _split_subtitle_chunks(script_body)
+    chunks = _split_subtitle_chunks(script_body, max_chars_per_line=26, max_lines=2)
     if chunks:
         seg_dur = duration / len(chunks)
-        filters.append("drawbox=x=0:y=ih-360:w=iw:h=220:color=black@0.6:t=fill")
+        filters.append("drawbox=x=0:y=ih-380:w=iw:h=240:color=black@0.6:t=fill")
         for idx, chunk in enumerate(chunks):
             start_t = idx * seg_dur
             end_t = duration if idx == len(chunks) - 1 else (idx + 1) * seg_dur
             sub_escaped = _escape_drawtext(chunk)
             filters.append(
-                f"drawtext=text='{sub_escaped}':fontcolor=yellow:fontsize=42:"
-                "x=(w-text_w)/2:y=h-275:box=0:"
+                f"drawtext=text='{sub_escaped}':fontcolor=yellow:fontsize=38:"
+                "line_spacing=12:x=(w-text_w)/2:y=(h-380)+(240-text_h)/2:box=0:"
                 f"enable='between(t,{start_t:.2f},{end_t:.2f})'"
             )
 
