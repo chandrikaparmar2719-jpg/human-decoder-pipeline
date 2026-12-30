@@ -109,6 +109,9 @@ def main() -> int:
     tts_voice = os.environ.get("TTS_VOICE", "en-IN-PrabhatNeural").strip()
     publish_live = os.environ.get("PUBLISH_LIVE", "false").lower() == "true"
 
+    # Process only 1 PENDING row per run so you can safely keep your full queue as PENDING.
+    max_rows_per_run = int(os.environ.get("MAX_ROWS_PER_RUN", "1"))
+
     gc = get_sheets_client()
     sh = gc.open_by_key(sheet_id)
     planner = sh.worksheet("Planner")
@@ -127,6 +130,11 @@ def main() -> int:
         print("No PENDING rows found in Planner.")
         return 0
 
+    selected_rows = pending_rows[:max_rows_per_run]
+    print(
+        f"Found {len(pending_rows)} PENDING row(s); processing {len(selected_rows)} in this run."
+    )
+
     yt_access_token = refresh_youtube_access_token(
         yt_client_id, yt_client_secret, yt_refresh_token
     )
@@ -138,7 +146,7 @@ def main() -> int:
 
     now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%d")
 
-    for row_num, row in pending_rows:
+    for row_num, row in selected_rows:
         video_id = str(row.get("video_id", f"ROW-{row_num}")).strip()
         media_format = str(row.get("format", "short")).strip().lower()
         if media_format not in ("short", "long"):
