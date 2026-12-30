@@ -57,30 +57,71 @@ async def _synth_tts_with_timings(
 
 
 def _build_timed_cues_from_words(
-    words: list[dict], total_duration: float, max_words: int = 4
+    words: list[dict], total_duration: float, max_words: int = 4, wrap_width: int = 24
 ) -> list[dict]:
     if not words:
         return []
+
+    groups: list[list[dict]] = []
+    current: list[dict] = []
+
+    for idx, word in enumerate(words):
+        current.append(word)
+        token = word["text"]
+        next_word = words[idx + 1] if idx + 1 < len(words) else None
+        gap = (next_word["start"] - word["end"]) if next_word else 0.0
+
+        hit_sentence_end = bool(re.search(r"[.!?][\"')\]]*$", token))
+        hit_clause_end = len(current) >= 4 and bool(
+            re.search(r"[,;:][\"')\]]*$", token)
+        )
+        hit_pause = len(current) >= 2 and gap >= 0.45
+        hit_cap = len(current) >= max_words
+
+        if hit_sentence_end or hit_clause_end or hit_pause or hit_cap or next_word is None:
+            groups.append(current)
+            current = []
+
     cues: list[dict] = []
-    for i in range(0, len(words), max_words):
-        grp = words[i : i + max_words]
+    for i, grp in enumerate(groups):
         start_t = grp[0]["start"]
-        if i + max_words < len(words):
-            end_t = max(grp[-1]["end"], words[i + max_words]["start"])
+        if i + 1 < len(groups):
+            next_start = groups[i + 1][0]["start"]
+            end_t = max(grp[-1]["end"] + 0.12, min(next_start - 0.04, grp[-1]["end"] + 0.5))
+            if end_t <= start_t:
+                end_t = next_start
         else:
             end_t = max(grp[-1]["end"], total_duration)
+
         phrase = " ".join(w["text"] for w in grp)
-        wrapped = textwrap.fill(phrase, width=24)
-        cues.append({"start": start_t, "end": max(end_t, start_t + 0.25), "text": wrapped})
+        wrapped = textwrap.fill(phrase, width=wrap_width)
+        cues.append(
+            {"start": start_t, "end": max(end_t, start_t + 0.35), "text": wrapped}
+        )
     return cues
 
 
-def _build_fallback_cues(script_body: str, total_duration: float) -> list[dict]:
+def _split_clauses_for_fallback(script_body: str, max_words: int) -> list[list[str]]:
     cleaned = re.sub(r"\s+", " ", (script_body or "").strip())
     if not cleaned:
         return []
-    words = cleaned.split()
-    groups = [words[i : i + 4] for i in range(0, len(words), 4)]
+    raw_clauses = re.split(r"(?<=[.!?,;:])\s+", cleaned)
+    groups: list[list[str]] = []
+    for clause in raw_clauses:
+        words = clause.split()
+        if not words:
+            continue
+        for i in range(0, len(words), max_words):
+            groups.append(words[i : i + max_words])
+    return groups
+
+
+def _build_fallback_cues(
+    script_body: str, total_duration: float, max_words: int = 4, wrap_width: int = 24
+) -> list[dict]:
+    groups = _split_clauses_for_fallback(script_body, max_words=max_words)
+    if not groups:
+        return []
     weights = [max(sum(len(w) for w in g), 1) for g in groups]
     total_w = sum(weights)
 
@@ -91,8 +132,10 @@ def _build_fallback_cues(script_body: str, total_duration: float) -> list[dict]:
         start_t = cursor
         end_t = total_duration if idx == len(groups) - 1 else cursor + seg_dur
         cursor = end_t
-        wrapped = textwrap.fill(" ".join(grp), width=24)
-        cues.append({"start": start_t, "end": max(end_t, start_t + 0.25), "text": wrapped})
+        wrapped = textwrap.fill(" ".join(grp), width=wrap_width)
+        cues.append(
+            {"start": start_t, "end": max(end_t, start_t + 0.35), "text": wrapped}
+        )
     return cues
 
 
@@ -101,6 +144,8 @@ def synthesize_voiceover(
     out_mp3: Path,
     voice: str,
     cues_out: Path | None = None,
+    max_words: int = 4,
+    wrap_width: int = 24,
 ) -> float:
     text = (script_body or "Human Decoder").strip()
     provider = os.environ.get("TTS_PROVIDER", "auto").strip().lower()
@@ -110,9 +155,13 @@ def synthesize_voiceover(
         try:
             words = asyncio.run(_synth_tts_with_timings(text, voice, out_mp3))
             duration = _probe_duration(out_mp3)
-            cues = _build_timed_cues_from_words(words, duration, max_words=4)
+            cues = _build_timed_cues_from_words(
+                words, duration, max_words=max_words, wrap_width=wrap_width
+            )
             if not cues:
-                cues = _build_fallback_cues(text, duration)
+                cues = _build_fallback_cues(
+                    text, duration, max_words=max_words, wrap_width=wrap_width
+                )
             if cues_out:
                 cues_out.write_text(json.dumps(cues), encoding="utf-8")
             return duration
@@ -134,7 +183,9 @@ def synthesize_voiceover(
             tts = gTTS(text=text, lang=lang, tld=tld)
             tts.save(str(out_mp3))
             duration = _probe_duration(out_mp3)
-            cues = _build_fallback_cues(text, duration)
+            cues = _build_fallback_cues(
+                text, duration, max_words=max_words, wrap_width=wrap_width
+            )
             if cues_out:
                 cues_out.write_text(json.dumps(cues), encoding="utf-8")
             return duration
@@ -159,7 +210,9 @@ def synthesize_voiceover(
         ]
     )
     duration = _probe_duration(out_mp3)
-    cues = _build_fallback_cues(text, duration)
+    cues = _build_fallback_cues(
+        text, duration, max_words=max_words, wrap_width=wrap_width
+    )
     if cues_out:
         cues_out.write_text(json.dumps(cues), encoding="utf-8")
     return duration
@@ -182,16 +235,6 @@ def download_clips(urls: list[str], work_dir: Path, limit: int = 3) -> list[Path
 def _escape_filter_path(path: Path) -> str:
     s = str(path.resolve())
     return s.replace("\\", "/").replace(":", "\\:").replace("'", "\\'")
-
-
-def _escape_drawtext(text: str) -> str:
-    return (
-        text.replace("\\", "\\\\")
-        .replace(":", "\\:")
-        .replace("'", "\\'")
-        .replace("%", "\\%")
-        .strip()
-    )
 
 
 def _build_concat_video(
@@ -331,7 +374,7 @@ def render_vertical_reel(
     if cues_path and cues_path.exists():
         cues = json.loads(cues_path.read_text(encoding="utf-8"))
     if not cues:
-        cues = _build_fallback_cues(script_body, duration)
+        cues = _build_fallback_cues(script_body, duration, max_words=4, wrap_width=24)
 
     if cues:
         filters.append("drawbox=x=0:y=ih-380:w=iw:h=240:color=black@0.6:t=fill")
@@ -387,8 +430,10 @@ def render_long_video(
     hook_title: str,
     out_mp4: Path,
     work_dir: Path,
+    script_body: str = "",
+    cues_path: Path | None = None,
 ) -> Path:
-    merged_video, _ = _build_concat_video(
+    merged_video, duration = _build_concat_video(
         clip_paths=clip_paths,
         audio_path=audio_path,
         work_dir=work_dir,
@@ -403,11 +448,33 @@ def render_long_video(
     title_file.write_text(
         re.sub(r"\s+", " ", (hook_title or "Human Decoder").strip()), encoding="utf-8"
     )
-    vf_filter = (
-        "drawbox=x=0:y=40:w=iw:h=110:color=black@0.45:t=fill,"
-        f"drawtext=textfile='{_escape_filter_path(title_file)}':"
-        "fontcolor=white:fontsize=40:x=60:y=75:box=0"
-    )
+    filters = [
+        "drawbox=x=0:y=40:w=iw:h=110:color=black@0.45:t=fill",
+        (
+            f"drawtext=textfile='{_escape_filter_path(title_file)}':"
+            "fontcolor=white:fontsize=40:x=60:y=75:box=0"
+        ),
+    ]
+
+    cues: list[dict] = []
+    if cues_path and cues_path.exists():
+        cues = json.loads(cues_path.read_text(encoding="utf-8"))
+    if not cues:
+        cues = _build_fallback_cues(script_body, duration, max_words=8, wrap_width=52)
+
+    if cues:
+        filters.append("drawbox=x=0:y=ih-200:w=iw:h=160:color=black@0.58:t=fill")
+        for idx, cue in enumerate(cues):
+            cue_file = work_dir / f"long_cue_{idx}.txt"
+            cue_file.write_text(cue["text"], encoding="utf-8")
+            start_t = float(cue["start"])
+            end_t = float(cue["end"])
+            filters.append(
+                f"drawtext=textfile='{_escape_filter_path(cue_file)}':"
+                "fontcolor=yellow:fontsize=40:line_spacing=10:"
+                "x=(w-text_w)/2:y=(h-200)+(160-text_h)/2:box=0:"
+                f"enable='between(t,{start_t:.2f},{end_t:.2f})'"
+            )
 
     _run(
         [
@@ -418,7 +485,7 @@ def render_long_video(
             "-i",
             str(audio_path),
             "-vf",
-            vf_filter,
+            ",".join(filters),
             "-map",
             "0:v:0",
             "-map",
