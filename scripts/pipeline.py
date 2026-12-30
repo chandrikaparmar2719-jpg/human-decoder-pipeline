@@ -153,9 +153,12 @@ def main() -> int:
             with TemporaryDirectory() as tmp:
                 work_dir = Path(tmp)
                 audio_path = work_dir / "voiceover.mp3"
+                cues_path = work_dir / "cues.json"
                 out_mp4 = work_dir / f"{video_id}.mp4"
 
-                duration = synthesize_voiceover(script_text, audio_path, tts_voice)
+                duration = synthesize_voiceover(
+                    script_text, audio_path, tts_voice, cues_out=cues_path
+                )
                 downloaded = download_clips(clips, work_dir, limit=clip_limit)
 
                 if media_format == "long":
@@ -170,6 +173,7 @@ def main() -> int:
                         out_mp4,
                         work_dir,
                         script_body=script_text,
+                        cues_path=cues_path,
                     )
 
                 media_url = upload_video_to_github_release(
@@ -191,8 +195,6 @@ def main() -> int:
                     f"format={media_format}; duration={duration:.1f}s; url={media_url}; yt_token_ok={bool(yt_access_token)}",
                 ])
             else:
-                # For format == "long", wire YouTube only (skip Meta Reels/Shorts).
-                # For format == "short", wire YouTube Shorts, Facebook Reels, and Instagram Reels.
                 planner.update_cell(row_num, status_col, "READY_FOR_MEDIA")
         except Exception as exc:
             planner.update_cell(row_num, status_col, "FAILED")
