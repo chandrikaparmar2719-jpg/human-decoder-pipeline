@@ -11,7 +11,6 @@ from google.oauth2.service_account import Credentials
 
 from media_builder import (
     download_clips,
-    generate_thumbnail,
     render_long_video,
     render_vertical_reel,
     synthesize_voiceover,
@@ -21,7 +20,6 @@ from publishers import (
     upload_to_facebook_reel,
     upload_to_instagram_reel,
     upload_to_youtube,
-    upload_youtube_thumbnail,
 )
 
 SCOPES = ["https://www.googleapis.com/auth/spreadsheets"]
@@ -110,6 +108,8 @@ def main() -> int:
     gh_token = require_env("GITHUB_TOKEN")
     tts_voice = os.environ.get("TTS_VOICE", "en-IN-PrabhatNeural").strip()
     publish_live = os.environ.get("PUBLISH_LIVE", "false").lower() == "true"
+
+    # Process only 1 PENDING row per run so you can safely keep your full queue as PENDING.
     max_rows_per_run = int(os.environ.get("MAX_ROWS_PER_RUN", "1"))
 
     gc = get_sheets_client()
@@ -157,7 +157,6 @@ def main() -> int:
             row.get("script_body") or row.get("hook_title") or ""
         ).strip()
         hook_title = str(row.get("hook_title") or video_id).strip()
-        thumb_text = str(row.get("thumb_text") or hook_title).strip()
         yt_title = str(row.get("yt_title") or hook_title).strip()
         yt_description = str(row.get("yt_description") or script_text).strip()
         yt_tags = str(row.get("yt_tags") or "psychology,humanbehavior").strip()
@@ -177,7 +176,6 @@ def main() -> int:
                 audio_path = work_dir / "voiceover.mp3"
                 cues_path = work_dir / "cues.json"
                 out_mp4 = work_dir / f"{video_id}.mp4"
-                thumb_path: Path | None = None
 
                 duration = synthesize_voiceover(
                     script_text,
@@ -205,8 +203,6 @@ def main() -> int:
                         script_body=script_text,
                         cues_path=cues_path,
                     )
-                    thumb_path = work_dir / f"{video_id}_thumb.jpg"
-                    generate_thumbnail(out_mp4, thumb_text, thumb_path, work_dir)
                 else:
                     render_vertical_reel(
                         downloaded,
@@ -225,18 +221,6 @@ def main() -> int:
                     f"{video_id}: hosted {media_format} URL -> {media_url} ({duration:.1f}s)"
                 )
 
-                thumb_url = ""
-                if thumb_path and thumb_path.exists():
-                    thumb_url = upload_video_to_github_release(
-                        thumb_path,
-                        video_id,
-                        gh_repo,
-                        gh_token,
-                        content_type="image/jpeg",
-                        asset_name=f"{video_id}_thumb.jpg",
-                    )
-                    print(f"{video_id}: hosted thumbnail URL -> {thumb_url}")
-
                 if not publish_live:
                     planner.update_cell(row_num, status_col, "RENDERED_DRY_RUN")
                     analytics.append_row([
@@ -247,7 +231,7 @@ def main() -> int:
                         0,
                         0,
                         0,
-                        f"format={media_format}; duration={duration:.1f}s; url={media_url}; thumb={thumb_url}",
+                        f"format={media_format}; duration={duration:.1f}s; url={media_url}",
                     ])
                 else:
                     yt_url = upload_to_youtube(
@@ -258,18 +242,6 @@ def main() -> int:
                         tags_csv=yt_tags,
                         is_short=(media_format == "short"),
                     )
-                    if media_format == "long" and thumb_path and thumb_path.exists():
-                        try:
-                            upload_youtube_thumbnail(
-                                yt_url, thumb_path, yt_access_token
-                            )
-                            print(f"{video_id}: custom YouTube thumbnail uploaded")
-                        except Exception as thumb_exc:
-                            print(
-                                f"{video_id}: thumbnail upload warning ({thumb_exc})",
-                                file=sys.stderr,
-                            )
-
                     analytics.append_row([
                         now_iso,
                         video_id,
@@ -278,7 +250,7 @@ def main() -> int:
                         0,
                         0,
                         0,
-                        f"url={yt_url}; media={media_url}; thumb={thumb_url}",
+                        f"url={yt_url}; media={media_url}",
                     ])
 
                     if media_format == "short":
