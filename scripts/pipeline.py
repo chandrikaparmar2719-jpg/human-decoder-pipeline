@@ -16,6 +16,11 @@ from media_builder import (
     synthesize_voiceover,
     upload_video_to_github_release,
 )
+from publishers import (
+    upload_to_facebook_reel,
+    upload_to_instagram_reel,
+    upload_to_youtube,
+)
 
 SCOPES = ["https://www.googleapis.com/auth/spreadsheets"]
 
@@ -144,6 +149,12 @@ def main() -> int:
             row.get("script_body") or row.get("hook_title") or ""
         ).strip()
         hook_title = str(row.get("hook_title") or video_id).strip()
+        yt_title = str(row.get("yt_title") or hook_title).strip()
+        yt_description = str(row.get("yt_description") or script_text).strip()
+        yt_tags = str(row.get("yt_tags") or "psychology,humanbehavior").strip()
+        ig_fb_caption = str(
+            row.get("ig_fb_caption") or f"{hook_title}\n\n{script_text}".strip()
+        ).strip()
         clip_limit = 6 if media_format == "long" else 3
 
         try:
@@ -179,23 +190,78 @@ def main() -> int:
                 media_url = upload_video_to_github_release(
                     out_mp4, video_id, gh_repo, gh_token
                 )
+                print(
+                    f"{video_id}: hosted {media_format} URL -> {media_url} ({duration:.1f}s)"
+                )
 
-            print(f"{video_id}: hosted {media_format} URL -> {media_url} ({duration:.1f}s)")
+                if not publish_live:
+                    planner.update_cell(row_num, status_col, "RENDERED_DRY_RUN")
+                    analytics.append_row([
+                        now_iso,
+                        video_id,
+                        f"media_release_{media_format}",
+                        0,
+                        0,
+                        0,
+                        0,
+                        f"format={media_format}; duration={duration:.1f}s; url={media_url}",
+                    ])
+                else:
+                    yt_url = upload_to_youtube(
+                        mp4_path=out_mp4,
+                        access_token=yt_access_token,
+                        title=yt_title,
+                        description=yt_description,
+                        tags_csv=yt_tags,
+                        is_short=(media_format == "short"),
+                    )
+                    analytics.append_row([
+                        now_iso,
+                        video_id,
+                        "youtube_shorts" if media_format == "short" else "youtube_long",
+                        0,
+                        0,
+                        0,
+                        0,
+                        f"url={yt_url}; media={media_url}",
+                    ])
 
-            if not publish_live:
-                planner.update_cell(row_num, status_col, "RENDERED_DRY_RUN")
-                analytics.append_row([
-                    now_iso,
-                    video_id,
-                    f"media_release_{media_format}",
-                    0,
-                    0,
-                    0,
-                    0,
-                    f"format={media_format}; duration={duration:.1f}s; url={media_url}; yt_token_ok={bool(yt_access_token)}",
-                ])
-            else:
-                planner.update_cell(row_num, status_col, "READY_FOR_MEDIA")
+                    if media_format == "short":
+                        fb_url = upload_to_facebook_reel(
+                            mp4_path=out_mp4,
+                            page_id=fb_page_id,
+                            page_token=fb_page_token,
+                            caption=ig_fb_caption,
+                        )
+                        analytics.append_row([
+                            now_iso,
+                            video_id,
+                            "facebook_reels",
+                            0,
+                            0,
+                            0,
+                            0,
+                            f"url={fb_url}",
+                        ])
+
+                        ig_url = upload_to_instagram_reel(
+                            ig_user_id=ig_user_id,
+                            page_token=fb_page_token,
+                            video_url=media_url,
+                            caption=ig_fb_caption,
+                        )
+                        analytics.append_row([
+                            now_iso,
+                            video_id,
+                            "instagram_reels",
+                            0,
+                            0,
+                            0,
+                            0,
+                            f"url={ig_url}",
+                        ])
+
+                    planner.update_cell(row_num, status_col, "PUBLISHED")
         except Exception as exc:
             planner.update_cell(row_num, status_col, "FAILED")
             print(f"Error processing {video_id}: {exc}", file=sys.stderr)
