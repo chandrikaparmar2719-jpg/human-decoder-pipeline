@@ -10,6 +10,46 @@ from google.oauth2.service_account import Credentials
 
 SCOPES = ["https://www.googleapis.com/auth/spreadsheets"]
 
+# Built-in evergreen psychology topic pool for self-sustaining weekly planning
+TOPIC_POOL = [
+    "confirmation bias",
+    "spotlight effect",
+    "anchoring bias",
+    "dunning kruger effect",
+    "zeigarnik effect",
+    "halo effect",
+    "bystander effect",
+    "baader meinhof phenomenon",
+    "paradox of choice",
+    "hedonic treadmill",
+    "fundamental attribution error",
+    "availability heuristic",
+    "reciprocity principle",
+    "social proof",
+    "mere exposure effect",
+    "prattfall effect",
+    "pygmalion effect",
+    "ben franklin effect",
+    "peak end rule",
+    "ikea effect",
+    "survivorship bias",
+    "gamblers fallacy",
+    "barnum effect",
+    "framing effect",
+    "scarcity principle",
+    "curiosity gap",
+    "decoy effect",
+    "sunk cost fallacy",
+    "loss aversion",
+    "status quo bias",
+    "negativity bias",
+    "cognitive dissonance",
+    "reactance theory",
+    "self serving bias",
+    "planning fallacy",
+    "parkinsons law",
+]
+
 
 def require_env(name: str) -> str:
     val = os.environ.get(name, "").strip()
@@ -81,6 +121,54 @@ def _find_improvement_ws(sh: gspread.Spreadsheet, name: str):
     return None
 
 
+def _normalize(text: str) -> str:
+    return re.sub(r"[^a-z0-9]+", " ", str(text or "").lower()).strip()
+
+
+def select_next_topics(
+    planner_records: list[dict],
+    review_records: list[dict],
+    batch_size: int = 3,
+    extra_seed_topics: str = "",
+) -> list[str]:
+    used_blobs: list[str] = []
+
+    for r in planner_records:
+        used_blobs.append(_normalize(r.get("video_id", "")))
+        used_blobs.append(_normalize(r.get("hook_title", "")))
+        used_blobs.append(_normalize(r.get("yt_title", "")))
+
+    for r in review_records:
+        raw_topics = str(r.get("next_batch_topics", "") or "")
+        for t in re.split(r"[,;\n]+", raw_topics):
+            used_blobs.append(_normalize(t))
+
+    used_text = " | ".join(b for b in used_blobs if b)
+
+    candidates: list[str] = []
+    if extra_seed_topics:
+        for t in re.split(r"[,;\n]+", extra_seed_topics):
+            cleaned = t.strip().lower()
+            if cleaned and cleaned not in candidates:
+                candidates.append(cleaned)
+    for t in TOPIC_POOL:
+        if t not in candidates:
+            candidates.append(t)
+
+    picked: list[str] = []
+    for topic in candidates:
+        norm_topic = _normalize(topic)
+        if not norm_topic:
+            continue
+        if norm_topic in used_text:
+            continue
+        picked.append(topic)
+        if len(picked) >= batch_size:
+            break
+
+    return picked
+
+
 def main() -> int:
     sheet_id = require_env("GOOGLE_SHEET_ID")
     yt_client_id = require_env("YT_CLIENT_ID")
@@ -91,10 +179,8 @@ def main() -> int:
         "IMPROVEMENT_SHEET_NAME", "Improvements_&_Next_Plan"
     ).strip()
     lookback_days = int(os.environ.get("REVIEW_LOOKBACK_DAYS", "7"))
-    seed_topics = os.environ.get(
-        "DEFAULT_NEXT_TOPICS",
-        "confirmation bias, spotlight effect, anchoring bias",
-    ).strip()
+    batch_size = int(os.environ.get("WEEKLY_TOPIC_BATCH_SIZE", "3"))
+    seed_topics = os.environ.get("DEFAULT_NEXT_TOPICS", "").strip()
 
     gc = get_sheets_client()
     sh = gc.open_by_key(sheet_id)
@@ -106,11 +192,12 @@ def main() -> int:
             f"Could not find improvement worksheet matching '{review_sheet_name}'"
         )
 
+    planner_records = planner_ws.get_all_records()
     planner_hooks = {
         str(r.get("video_id", "")).strip(): str(
             r.get("hook_title") or r.get("yt_title") or ""
         ).strip()
-        for r in planner_ws.get_all_records()
+        for r in planner_records
         if str(r.get("video_id", "")).strip()
     }
 
@@ -164,34 +251,48 @@ def main() -> int:
     now_utc = datetime.now(timezone.utc)
     week_of = (now_utc - timedelta(days=lookback_days)).strftime("%Y-%m-%d")
 
-    existing_weeks = {
-        str(r.get("week_of", "")).strip() for r in review_ws.get_all_records()
-    }
+    review_records = review_ws.get_all_records()
+    existing_weeks = {str(r.get("week_of", "")).strip() for r in review_records}
     if week_of in existing_weeks:
         print(
             f"[analytics-review] review for week_of={week_of} already exists; skipping append"
         )
         return 0
 
+    next_topics_list = select_next_topics(
+        planner_records=planner_records,
+        review_records=review_records,
+        batch_size=batch_size,
+        extra_seed_topics=seed_topics,
+    )
+    if not next_topics_list:
+        print("[analytics-review] topic pool exhausted; add new topics to TOPIC_POOL")
+        next_topics_str = ""
+    else:
+        next_topics_str = ", ".join(next_topics_list)
+
     if ranked:
         top_views, top_vid, top_hook = ranked[0]
+        total_views = sum(v for v, _, _ in ranked)
         top_summary = f"{top_vid}: {top_hook} ({top_views} views)"
-        pattern = (
-            f"Sampled {len(ranked)} YouTube uploads; total views={sum(v for v, _, _ in ranked)}"
-        )
+        pattern = f"Sampled {len(ranked)} YouTube uploads; total views={total_views}"
         what_to_change = (
             "Double down on the top hook framing in the first 3s; keep ambient bed audible under narration"
         )
     else:
         top_summary = "No YouTube view stats yet (initial run)"
         pattern = "Awaiting 7-day retention/CTR baseline"
-        what_to_change = "Verify publish_live runs and keep ambient bed audible under narration"
+        what_to_change = (
+            "Verify publish_live runs and keep ambient bed audible under narration"
+        )
 
     review_ws.append_row(
-        [week_of, top_summary, pattern, what_to_change, seed_topics],
+        [week_of, top_summary, pattern, what_to_change, next_topics_str],
         value_input_option="USER_ENTERED",
     )
-    print(f"[analytics-review] appended review for week_of={week_of} -> {top_summary}")
+    print(
+        f"[analytics-review] appended review for week_of={week_of} | top='{top_summary}' | next='{next_topics_str}'"
+    )
     return 0
 
 
