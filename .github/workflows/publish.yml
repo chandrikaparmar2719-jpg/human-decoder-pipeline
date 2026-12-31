@@ -51,4 +51,5 @@ jobs:
           AMBIENT_MUSIC_PATH: ${{ vars.AMBIENT_MUSIC_PATH || '' }}
           AMBIENT_MUSIC_VOLUME: ${{ vars.AMBIENT_MUSIC_VOLUME || '0.16' }}
           PUBLISH_LIVE: ${{ (github.event_name == 'schedule' && 'true') || inputs.publish_live || 'false' }}
+          PROMOTE_IMPROVEMENTS: ${{ vars.PROMOTE_IMPROVEMENTS || 'false' }}
         run: python scripts/pipeline.py
