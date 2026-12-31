@@ -47,7 +47,8 @@ jobs:
           TTS_VOICE: ${{ vars.TTS_VOICE || 'en-US-BrianMultilingualNeural' }}
           TTS_RATE: ${{ vars.TTS_RATE || '-8%' }}
           TTS_PITCH: ${{ vars.TTS_PITCH || '-2Hz' }}
+          AMBIENT_MUSIC_MODE: ${{ vars.AMBIENT_MUSIC_MODE || 'procedural' }}
           AMBIENT_MUSIC_PATH: ${{ vars.AMBIENT_MUSIC_PATH || '' }}
-          AMBIENT_MUSIC_VOLUME: ${{ vars.AMBIENT_MUSIC_VOLUME || '0.07' }}
+          AMBIENT_MUSIC_VOLUME: ${{ vars.AMBIENT_MUSIC_VOLUME || '0.16' }}
           PUBLISH_LIVE: ${{ (github.event_name == 'schedule' && 'true') || inputs.publish_live || 'false' }}
         run: python scripts/pipeline.py
