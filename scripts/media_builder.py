@@ -31,6 +31,35 @@ def _probe_duration(media_path: Path) -> float:
     return max(float(out or 15.0), 1.0)
 
 
+def _log_volume_stats(label: str, audio_path: Path) -> None:
+    try:
+        proc = subprocess.run(
+            [
+                "ffmpeg",
+                "-hide_banner",
+                "-i",
+                str(audio_path),
+                "-af",
+                "volumedetect",
+                "-f",
+                "null",
+                "-",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        lines = [
+            ln.strip()
+            for ln in (proc.stderr or "").splitlines()
+            if "mean_volume:" in ln or "max_volume:" in ln
+        ]
+        if lines:
+            print(f"[audio-check] {label}: " + " | ".join(lines))
+    except Exception:
+        pass
+
+
 def _prep_narration_text(text: str) -> str:
     cleaned = re.sub(r"\s+", " ", (text or "Human Decoder").strip())
     cleaned = re.sub(r"\.{2,}", "...", cleaned)
@@ -248,13 +277,13 @@ def synthesize_voiceover(
 
 
 def _generate_procedural_ambient_bed(out_mp3: Path, duration: float) -> bool:
-    """Create a warm, copyright-safe ambient chord bed via FFmpeg."""
+    """Create a warm, speaker-audible ambient chord bed via FFmpeg."""
     total_dur = max(duration + 2.0, 6.0)
     filter_complex = (
-        f"aevalsrc=0.14*sin(2*PI*110*t)+0.09*sin(2*PI*164.81*t)+0.06*sin(2*PI*220*t):"
+        f"aevalsrc=0.28*sin(2*PI*130.81*t)+0.20*sin(2*PI*196.00*t)+0.14*sin(2*PI*261.63*t)+0.08*sin(2*PI*392.00*t):"
         f"s=44100:d={total_dur:.2f},"
-        f"lowpass=f=440,tremolo=f=0.15:d=0.3,"
-        f"afade=t=in:st=0:d=1.2,afade=t=out:st={max(total_dur - 1.5, 0.0):.2f}:d=1.5[bed]"
+        f"highpass=f=90,lowpass=f=1400,tremolo=f=0.22:d=0.35,"
+        f"afade=t=in:st=0:d=1.0,afade=t=out:st={max(total_dur - 1.5, 0.0):.2f}:d=1.5[bed]"
     )
     try:
         _run(
@@ -268,14 +297,16 @@ def _generate_procedural_ambient_bed(out_mp3: Path, duration: float) -> bool:
                 "-c:a",
                 "libmp3lame",
                 "-q:a",
-                "4",
+                "3",
                 str(out_mp3),
             ],
             timeout=180,
         )
         ok = out_mp3.exists() and out_mp3.stat().st_size > 0
         if ok:
-            print(f"Generated procedural ambient bed: {out_mp3.name} ({out_mp3.stat().st_size} bytes)")
+            print(
+                f"Generated procedural ambient bed: {out_mp3.name} ({out_mp3.stat().st_size} bytes)"
+            )
         return ok
     except Exception as exc:
         print(f"Procedural ambient bed failed ({exc})")
@@ -287,11 +318,13 @@ def mix_ambient_bed(
     out_mp3: Path,
     work_dir: Path,
     music_path: str | Path | None = None,
-    volume: float = 0.16,
+    volume: float = 0.28,
     mode: str = "procedural",
 ) -> Path:
     mode_clean = (mode or "procedural").strip().lower()
-    print(f"Ambient mix config: mode={mode_clean}, path={music_path or '<none>'}, volume={volume}")
+    print(
+        f"Ambient mix config: mode={mode_clean}, path={music_path or '<none>'}, volume={volume}"
+    )
     if mode_clean in ("off", "none", "false", "0"):
         return voice_mp3
 
@@ -310,7 +343,7 @@ def mix_ambient_bed(
         print("Ambient music source unavailable; using dry voiceover")
         return voice_mp3
 
-    vol = max(0.0, min(float(volume), 0.5))
+    vol = max(0.05, min(float(volume), 0.6))
     fade_out_start = max(duration - 1.5, 0.0)
     mixed_out = work_dir / out_mp3.name
 
@@ -339,12 +372,14 @@ def mix_ambient_bed(
                 "[out]",
                 "-c:a",
                 "libmp3lame",
-                "-q:a",
-                "3",
+                "-b:a",
+                "192k",
                 str(mixed_out),
             ],
             timeout=300,
         )
+        _log_volume_stats("voiceover_dry", voice_mp3)
+        _log_volume_stats("voiceover_mixed", mixed_out)
         print(f"Ambient music mixed successfully -> {mixed_out.name}")
         return mixed_out
     except Exception as exc:
