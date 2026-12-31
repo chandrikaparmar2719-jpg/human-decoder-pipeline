@@ -280,9 +280,9 @@ def _generate_procedural_ambient_bed(out_mp3: Path, duration: float) -> bool:
     """Create a warm, speaker-audible ambient chord bed via FFmpeg."""
     total_dur = max(duration + 2.0, 6.0)
     filter_complex = (
-        f"aevalsrc=0.28*sin(2*PI*130.81*t)+0.20*sin(2*PI*196.00*t)+0.14*sin(2*PI*261.63*t)+0.08*sin(2*PI*392.00*t):"
+        f"aevalsrc=0.34*sin(2*PI*130.81*t)+0.24*sin(2*PI*196.00*t)+0.18*sin(2*PI*261.63*t)+0.10*sin(2*PI*392.00*t):"
         f"s=44100:d={total_dur:.2f},"
-        f"highpass=f=90,lowpass=f=1400,tremolo=f=0.22:d=0.35,"
+        f"highpass=f=110,lowpass=f=1800,tremolo=f=0.22:d=0.35,"
         f"afade=t=in:st=0:d=1.0,afade=t=out:st={max(total_dur - 1.5, 0.0):.2f}:d=1.5[bed]"
     )
     try:
@@ -318,7 +318,7 @@ def mix_ambient_bed(
     out_mp3: Path,
     work_dir: Path,
     music_path: str | Path | None = None,
-    volume: float = 0.28,
+    volume: float = 0.38,
     mode: str = "procedural",
 ) -> Path:
     mode_clean = (mode or "procedural").strip().lower()
@@ -343,16 +343,17 @@ def mix_ambient_bed(
         print("Ambient music source unavailable; using dry voiceover")
         return voice_mp3
 
-    vol = max(0.05, min(float(volume), 0.6))
+    vol = max(0.15, min(float(volume), 0.75))
     fade_out_start = max(duration - 1.5, 0.0)
     mixed_out = work_dir / out_mp3.name
 
     filter_complex = (
-        f"[0:a]aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo,volume=1.0[voice];"
+        f"[0:a]aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo,volume=1.15[voice];"
         f"[1:a]aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo,"
         f"volume={vol:.3f},afade=t=in:st=0:d=1.0,afade=t=out:st={fade_out_start:.2f}:d=1.5,"
         f"atrim=0:{duration:.2f},asetpts=PTS-STARTPTS[bed];"
-        f"[voice][bed]amix=inputs=2:duration=first:weights=1.0 1.0:normalize=0[out]"
+        f"[voice][bed]amix=inputs=2:duration=first:weights=1.0 1.0:normalize=0,"
+        f"loudnorm=I=-14:TP=-1.0:LRA=11[out]"
     )
 
     try:
