@@ -33,7 +33,6 @@ def _probe_duration(media_path: Path) -> float:
 
 def _prep_narration_text(text: str) -> str:
     cleaned = re.sub(r"\s+", " ", (text or "Human Decoder").strip())
-    # Lightly normalize ellipsis and hyphenated pauses so Edge-TTS breathes naturally.
     cleaned = re.sub(r"\.{2,}", "...", cleaned)
     return cleaned
 
@@ -248,18 +247,66 @@ def synthesize_voiceover(
     return duration
 
 
+def _generate_procedural_ambient_bed(out_mp3: Path, duration: float) -> bool:
+    """Create a warm, copyright-safe ambient drone bed via FFmpeg."""
+    total_dur = max(duration + 2.0, 6.0)
+    filter_complex = (
+        f"sine=frequency=110:sample_rate=44100:duration={total_dur:.2f}[f1];"
+        f"sine=frequency=164.81:sample_rate=44100:duration={total_dur:.2f}[f2];"
+        f"sine=frequency=220:sample_rate=44100:duration={total_dur:.2f}[f3];"
+        f"[f1][f2][f3]amix=inputs=3:weights=0.5 0.35 0.25,"
+        f"lowpass=f=420,tremolo=f=0.14:d=0.35,"
+        f"afade=t=in:st=0:d=1.5,afade=t=out:st={max(total_dur - 2.0, 0.0):.2f}:d=2.0[bed]"
+    )
+    try:
+        _run(
+            [
+                "ffmpeg",
+                "-y",
+                "-filter_complex",
+                filter_complex,
+                "-map",
+                "[bed]",
+                "-c:a",
+                "libmp3lame",
+                "-q:a",
+                "4",
+                str(out_mp3),
+            ],
+            timeout=180,
+        )
+        return out_mp3.exists() and out_mp3.stat().st_size > 0
+    except Exception as exc:
+        print(f"Procedural ambient bed skipped ({exc})")
+        return False
+
+
 def mix_ambient_bed(
     voice_mp3: Path,
     out_mp3: Path,
     work_dir: Path,
     music_path: str | Path | None = None,
     volume: float = 0.07,
+    mode: str = "procedural",
 ) -> Path:
-    src = Path(music_path).expanduser() if music_path else None
-    if not src or not src.exists() or not src.is_file():
+    mode_clean = (mode or "procedural").strip().lower()
+    if mode_clean in ("off", "none", "false", "0"):
         return voice_mp3
 
     duration = _probe_duration(voice_mp3)
+    src: Path | None = None
+
+    candidate = Path(music_path).expanduser() if music_path else None
+    if candidate and candidate.exists() and candidate.is_file():
+        src = candidate
+    elif mode_clean == "procedural":
+        generated = work_dir / "ambient_procedural.mp3"
+        if _generate_procedural_ambient_bed(generated, duration):
+            src = generated
+
+    if not src:
+        return voice_mp3
+
     vol = max(0.0, min(float(volume), 0.5))
     fade_out_start = max(duration - 1.5, 0.0)
     mixed_out = work_dir / out_mp3.name
@@ -295,6 +342,7 @@ def mix_ambient_bed(
             ],
             timeout=300,
         )
+        print(f"Ambient music mixed from {src.name} at volume={vol:.3f}")
         return mixed_out
     except Exception as exc:
         print(f"Ambient music mix skipped ({exc}); using dry voiceover")
