@@ -248,15 +248,13 @@ def synthesize_voiceover(
 
 
 def _generate_procedural_ambient_bed(out_mp3: Path, duration: float) -> bool:
-    """Create a warm, copyright-safe ambient drone bed via FFmpeg."""
+    """Create a warm, copyright-safe ambient chord bed via FFmpeg."""
     total_dur = max(duration + 2.0, 6.0)
     filter_complex = (
-        f"sine=frequency=110:sample_rate=44100:duration={total_dur:.2f}[f1];"
-        f"sine=frequency=164.81:sample_rate=44100:duration={total_dur:.2f}[f2];"
-        f"sine=frequency=220:sample_rate=44100:duration={total_dur:.2f}[f3];"
-        f"[f1][f2][f3]amix=inputs=3:weights=0.5 0.35 0.25,"
-        f"lowpass=f=420,tremolo=f=0.14:d=0.35,"
-        f"afade=t=in:st=0:d=1.5,afade=t=out:st={max(total_dur - 2.0, 0.0):.2f}:d=2.0[bed]"
+        f"aevalsrc=0.14*sin(2*PI*110*t)+0.09*sin(2*PI*164.81*t)+0.06*sin(2*PI*220*t):"
+        f"s=44100:d={total_dur:.2f},"
+        f"lowpass=f=440,tremolo=f=0.15:d=0.3,"
+        f"afade=t=in:st=0:d=1.2,afade=t=out:st={max(total_dur - 1.5, 0.0):.2f}:d=1.5[bed]"
     )
     try:
         _run(
@@ -275,9 +273,12 @@ def _generate_procedural_ambient_bed(out_mp3: Path, duration: float) -> bool:
             ],
             timeout=180,
         )
-        return out_mp3.exists() and out_mp3.stat().st_size > 0
+        ok = out_mp3.exists() and out_mp3.stat().st_size > 0
+        if ok:
+            print(f"Generated procedural ambient bed: {out_mp3.name} ({out_mp3.stat().st_size} bytes)")
+        return ok
     except Exception as exc:
-        print(f"Procedural ambient bed skipped ({exc})")
+        print(f"Procedural ambient bed failed ({exc})")
         return False
 
 
@@ -286,10 +287,11 @@ def mix_ambient_bed(
     out_mp3: Path,
     work_dir: Path,
     music_path: str | Path | None = None,
-    volume: float = 0.07,
+    volume: float = 0.16,
     mode: str = "procedural",
 ) -> Path:
     mode_clean = (mode or "procedural").strip().lower()
+    print(f"Ambient mix config: mode={mode_clean}, path={music_path or '<none>'}, volume={volume}")
     if mode_clean in ("off", "none", "false", "0"):
         return voice_mp3
 
@@ -305,6 +307,7 @@ def mix_ambient_bed(
             src = generated
 
     if not src:
+        print("Ambient music source unavailable; using dry voiceover")
         return voice_mp3
 
     vol = max(0.0, min(float(volume), 0.5))
@@ -312,11 +315,11 @@ def mix_ambient_bed(
     mixed_out = work_dir / out_mp3.name
 
     filter_complex = (
-        f"[1:a]aloop=loop=-1:size=2e+09,volume={vol:.3f},"
-        f"afade=t=in:st=0:d=1.0,afade=t=out:st={fade_out_start:.2f}:d=1.5,"
+        f"[0:a]aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo,volume=1.0[voice];"
+        f"[1:a]aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo,"
+        f"volume={vol:.3f},afade=t=in:st=0:d=1.0,afade=t=out:st={fade_out_start:.2f}:d=1.5,"
         f"atrim=0:{duration:.2f},asetpts=PTS-STARTPTS[bed];"
-        f"[0:a]volume=1.0[voice];"
-        f"[voice][bed]amix=inputs=2:duration=first:dropout_transition=2[out]"
+        f"[voice][bed]amix=inputs=2:duration=first:weights=1.0 1.0:normalize=0[out]"
     )
 
     try:
@@ -342,10 +345,10 @@ def mix_ambient_bed(
             ],
             timeout=300,
         )
-        print(f"Ambient music mixed from {src.name} at volume={vol:.3f}")
+        print(f"Ambient music mixed successfully -> {mixed_out.name}")
         return mixed_out
     except Exception as exc:
-        print(f"Ambient music mix skipped ({exc}); using dry voiceover")
+        print(f"Ambient music mix failed ({exc}); falling back to dry voiceover")
         return voice_mp3
 
 
