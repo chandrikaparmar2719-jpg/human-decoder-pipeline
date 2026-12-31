@@ -103,7 +103,10 @@ async def _synth_tts_with_timings(
 
 
 def _build_timed_cues_from_words(
-    words: list[dict], total_duration: float, max_words: int = 4, wrap_width: int = 24
+    words: list[dict],
+    total_duration: float,
+    max_words: int = 4,
+    wrap_width: int = 24,
 ) -> list[dict]:
     if not words:
         return []
@@ -171,7 +174,10 @@ def _split_clauses_for_fallback(script_body: str, max_words: int) -> list[list[s
 
 
 def _build_fallback_cues(
-    script_body: str, total_duration: float, max_words: int = 4, wrap_width: int = 24
+    script_body: str,
+    total_duration: float,
+    max_words: int = 4,
+    wrap_width: int = 24,
 ) -> list[dict]:
     groups = _split_clauses_for_fallback(script_body, max_words=max_words)
     if not groups:
@@ -343,7 +349,6 @@ def mix_ambient_bed(
         print("Ambient music source unavailable; using dry voiceover")
         return voice_mp3
 
-    # Enforce a higher floor so the bed actually balances against Edge-TTS narration
     vol = max(0.55, min(float(volume), 1.0))
     fade_out_start = max(duration - 1.5, 0.0)
     mixed_out = work_dir / out_mp3.name
@@ -383,7 +388,9 @@ def mix_ambient_bed(
         _log_volume_stats("voiceover_dry", voice_mp3)
         _log_volume_stats("ambient_bed_raw", src)
         _log_volume_stats("voiceover_mixed", mixed_out)
-        print(f"Ambient music mixed successfully -> {mixed_out.name} (effective vol={vol:.3f})")
+        print(
+            f"Ambient music mixed successfully -> {mixed_out.name} (effective vol={vol:.3f})"
+        )
         return mixed_out
     except Exception as exc:
         print(f"Ambient music mix failed ({exc}); falling back to dry voiceover")
@@ -619,4 +626,212 @@ def render_vertical_reel(
 def render_long_video(
     clip_paths: list[Path],
     audio_path: Path,
-    hook
+    hook_title: str,
+    out_mp4: Path,
+    work_dir: Path,
+    script_body: str = "",
+    cues_path: Path | None = None,
+) -> Path:
+    merged_video, duration = _build_concat_video(
+        clip_paths=clip_paths,
+        audio_path=audio_path,
+        work_dir=work_dir,
+        width=1920,
+        height=1080,
+        min_clip_sec=10.0,
+        bg_color="0x111827",
+        timeout=1800,
+    )
+
+    title_file = work_dir / "long_title.txt"
+    title_file.write_text(
+        re.sub(r"\s+", " ", (hook_title or "Human Decoder").strip()), encoding="utf-8"
+    )
+
+    cues: list[dict] = []
+    if cues_path and cues_path.exists():
+        cues = json.loads(cues_path.read_text(encoding="utf-8"))
+    if not cues:
+        cues = _build_fallback_cues(script_body, duration, max_words=8, wrap_width=52)
+
+    filters = [
+        "drawbox=x=0:y=40:w=iw:h=110:color=black@0.45:t=fill",
+        (
+            f"drawtext=textfile='{_escape_filter_path(title_file)}':"
+            "fontcolor=white:fontsize=40:x=60:y=75:box=0"
+        ),
+    ]
+
+    if cues:
+        srt_path = work_dir / "subs.srt"
+        _write_srt(cues, srt_path)
+        srt_escaped = _escape_filter_path(srt_path)
+        filters.append(
+            f"subtitles='{srt_escaped}':force_style='PlayResX=1920,PlayResY=1080,FontSize=44,PrimaryColour=&H0000FFFF,BackColour=&H99000000,OutlineColour=&H00000000,BorderStyle=4,Outline=0,Shadow=0,Alignment=2,MarginV=56'"
+        )
+
+    _run(
+        [
+            "ffmpeg",
+            "-y",
+            "-i",
+            str(merged_video),
+            "-i",
+            str(audio_path),
+            "-vf",
+            ",".join(filters),
+            "-map",
+            "0:v:0",
+            "-map",
+            "1:a:0",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "veryfast",
+            "-crf",
+            "24",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "192k",
+            "-shortest",
+            "-movflags",
+            "+faststart",
+            str(out_mp4),
+        ],
+        timeout=1800,
+    )
+    return out_mp4
+
+
+def generate_thumbnail(
+    video_path: Path,
+    title_text: str,
+    out_jpg: Path,
+    work_dir: Path,
+    seek_sec: float = 3.0,
+) -> Path:
+    raw_frame = work_dir / f"thumb_raw_{out_jpg.stem}.jpg"
+    _run(
+        [
+            "ffmpeg",
+            "-y",
+            "-ss",
+            f"{max(seek_sec, 0.0):.2f}",
+            "-i",
+            str(video_path),
+            "-frames:v",
+            "1",
+            "-vf",
+            "scale=1280:720:force_original_aspect_ratio=increase,crop=1280:720",
+            str(raw_frame),
+        ],
+        timeout=120,
+    )
+
+    base = Image.open(raw_frame).convert("RGBA")
+    width, height = base.size
+
+    overlay = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+    draw_ov = ImageDraw.Draw(overlay)
+    scrim_end = int(width * 0.72)
+    for x in range(scrim_end):
+        alpha = int(215 * (1.0 - (x / scrim_end) ** 1.4))
+        draw_ov.line([(x, 0), (x, height)], fill=(10, 14, 24, alpha))
+    combined = Image.alpha_composite(base, overlay)
+
+    draw = ImageDraw.Draw(combined)
+    font_path = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
+    try:
+        font = ImageFont.truetype(font_path, 76)
+    except OSError:
+        font = ImageFont.load_default()
+
+    cleaned = re.sub(r"\s+", " ", (title_text or "Human Decoder").strip()).upper()
+    words = cleaned.split()
+    short_title = " ".join(words[:7])
+    lines = textwrap.wrap(short_title, width=14)[:3]
+
+    line_height = 92
+    total_text_h = len(lines) * line_height
+    start_y = max((height - total_text_h) // 2, 60)
+    start_x = 72
+
+    for idx, line in enumerate(lines):
+        y = start_y + idx * line_height
+        color = (255, 224, 60, 255) if idx == len(lines) - 1 else (255, 255, 255, 255)
+        draw.text((start_x + 3, y + 3), line, font=font, fill=(0, 0, 0, 180))
+        draw.text((start_x, y), line, font=font, fill=color)
+
+    combined.convert("RGB").save(out_jpg, format="JPEG", quality=90, optimize=True)
+    return out_jpg
+
+
+def upload_video_to_github_release(
+    mp4_path: Path,
+    video_id: str,
+    repo: str,
+    token: str,
+    tag: str = "media-renders",
+    content_type: str = "video/mp4",
+    asset_name: str | None = None,
+) -> str:
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+    }
+    base_url = f"https://api.github.com/repos/{repo}/releases"
+
+    rel_resp = requests.get(f"{base_url}/tags/{tag}", headers=headers, timeout=30)
+    if rel_resp.status_code == 404:
+        rel_resp = requests.post(
+            base_url,
+            headers=headers,
+            json={
+                "tag_name": tag,
+                "name": "Human Decoder Rendered Media",
+                "draft": False,
+                "prerelease": False,
+            },
+            timeout=30,
+        )
+    rel_resp.raise_for_status()
+    release_data = rel_resp.json()
+    release_id = release_data["id"]
+    upload_url = release_data["upload_url"].split("{", 1)[0]
+
+    final_name = asset_name or f"{video_id}.mp4"
+
+    assets_resp = requests.get(
+        f"{base_url}/{release_id}/assets", headers=headers, timeout=30
+    )
+    assets_resp.raise_for_status()
+    for asset in assets_resp.json():
+        if asset.get("name") == final_name:
+            requests.delete(
+                f"https://api.github.com/repos/{repo}/releases/assets/{asset['id']}",
+                headers=headers,
+                timeout=30,
+            ).raise_for_status()
+
+    with open(mp4_path, "rb") as fh:
+        up_resp = requests.post(
+            upload_url,
+            headers={
+                "Authorization": f"Bearer {token}",
+                "Accept": "application/vnd.github+json",
+                "Content-Type": content_type,
+            },
+            params={"name": final_name},
+            data=fh,
+            timeout=600,
+        )
+    up_resp.raise_for_status()
+    asset_info = up_resp.json()
+    download_url = asset_info.get("browser_download_url")
+    if not download_url:
+        raise RuntimeError(
+            f"Release upload succeeded without browser_download_url: {json.dumps(asset_info)}"
+        )
+    return download_url
