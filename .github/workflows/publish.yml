@@ -2,11 +2,16 @@ name: Human Decoder Pipeline
 
 on:
   schedule:
-    - cron: "30 13 * * *"   # 19:00 IST daily (13:30 UTC)
+    - cron: "30 13 * * *"   # Daily 19:00 IST publish run
+    - cron: "30 4 * * 1"     # Weekly Monday 10:00 IST analytics review
   workflow_dispatch:
     inputs:
       publish_live:
-        description: "Set to true only after media hosting/uploaders are wired"
+        description: "Publish to live platforms"
+        required: false
+        default: "false"
+      run_weekly_review:
+        description: "Sync YouTube stats and append weekly improvement row"
         required: false
         default: "false"
 
@@ -16,20 +21,20 @@ permissions:
 jobs:
   run-pipeline:
     runs-on: ubuntu-latest
+    if: >-
+      github.event_name == 'schedule' && github.event.schedule == '30 13 * * *'
+      || (github.event_name == 'workflow_dispatch' && inputs.run_weekly_review != 'true')
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
 
-      - name: Install system FFmpeg
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
-
-      - name: Set up Python
-        uses: actions/setup-python@v5
+      - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version: "3.11"
 
       - name: Install dependencies
-        run: pip install -r requirements.txt
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
 
       - name: Run pipeline
         env:
@@ -42,14 +47,45 @@ jobs:
           FB_PAGE_ID: ${{ secrets.FB_PAGE_ID }}
           FB_PAGE_ACCESS_TOKEN: ${{ secrets.FB_PAGE_ACCESS_TOKEN }}
           IG_USER_ID: ${{ secrets.IG_USER_ID }}
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TTS_VOICE: ${{ vars.TTS_VOICE || 'en-US-BrianMultilingualNeural' }}
           TTS_RATE: ${{ vars.TTS_RATE || '-8%' }}
           TTS_PITCH: ${{ vars.TTS_PITCH || '-2Hz' }}
-          AMBIENT_MUSIC_MODE: ${{ vars.AMBIENT_MUSIC_MODE || 'procedural' }}
           AMBIENT_MUSIC_PATH: ${{ vars.AMBIENT_MUSIC_PATH || '' }}
-          AMBIENT_MUSIC_VOLUME: ${{ vars.AMBIENT_MUSIC_VOLUME || '0.16' }}
-          PUBLISH_LIVE: ${{ (github.event_name == 'schedule' && 'true') || inputs.publish_live || 'false' }}
+          AMBIENT_MUSIC_VOLUME: ${{ vars.AMBIENT_MUSIC_VOLUME || '0.65' }}
+          AMBIENT_MUSIC_MODE: ${{ vars.AMBIENT_MUSIC_MODE || 'procedural' }}
+          IMPROVEMENT_SHEET_NAME: ${{ vars.IMPROVEMENT_SHEET_NAME || 'Improvements_&_Next_Plan' }}
+          IMPROVEMENT_LOG_LIMIT: ${{ vars.IMPROVEMENT_LOG_LIMIT || '10' }}
           PROMOTE_IMPROVEMENTS: ${{ vars.PROMOTE_IMPROVEMENTS || 'false' }}
+          MAX_PROMOTE_PER_RUN: ${{ vars.MAX_PROMOTE_PER_RUN || '5' }}
+          MAX_ROWS_PER_RUN: ${{ vars.MAX_ROWS_PER_RUN || '1' }}
+          PUBLISH_LIVE: ${{ github.event_name == 'workflow_dispatch' && inputs.publish_live || 'false' }}
         run: python scripts/pipeline.py
+
+  weekly-review:
+    runs-on: ubuntu-latest
+    if: >-
+      (github.event_name == 'schedule' && github.event.schedule == '30 4 * * 1')
+      || (github.event_name == 'workflow_dispatch' && inputs.run_weekly_review == 'true')
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: pip install gspread google-auth requests
+
+      - name: Sync analytics and write improvement row
+        env:
+          GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}
+          GOOGLE_SHEET_ID: ${{ secrets.GOOGLE_SHEET_ID }}
+          YT_CLIENT_ID: ${{ secrets.YT_CLIENT_ID }}
+          YT_CLIENT_SECRET: ${{ secrets.YT_CLIENT_SECRET }}
+          YT_REFRESH_TOKEN: ${{ secrets.YT_REFRESH_TOKEN }}
+          IMPROVEMENT_SHEET_NAME: ${{ vars.IMPROVEMENT_SHEET_NAME || 'Improvements_&_Next_Plan' }}
+          REVIEW_LOOKBACK_DAYS: ${{ vars.REVIEW_LOOKBACK_DAYS || '7' }}
+          DEFAULT_NEXT_TOPICS: ${{ vars.DEFAULT_NEXT_TOPICS || 'confirmation bias, spotlight effect, anchoring bias' }}
+        run: python scripts/analytics_review.py
