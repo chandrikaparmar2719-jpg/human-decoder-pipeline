@@ -285,3 +285,298 @@ def promote_ready_improvements(
 
 
 def main() -> int:
+    sheet_id = require_env("GOOGLE_SHEET_ID")
+    pixabay_key = require_env("PIXABAY_API_KEY")
+    yt_client_id = require_env("YT_CLIENT_ID")
+    yt_client_secret = require_env("YT_CLIENT_SECRET")
+    yt_refresh_token = require_env("YT_REFRESH_TOKEN")
+    fb_page_id = require_env("FB_PAGE_ID")
+    fb_page_token = require_env("FB_PAGE_ACCESS_TOKEN")
+    ig_user_id = require_env("IG_USER_ID")
+    gh_repo = require_env("GITHUB_REPOSITORY")
+    gh_token = require_env("GITHUB_TOKEN")
+    tts_voice = os.environ.get("TTS_VOICE", "en-US-BrianMultilingualNeural").strip()
+    tts_rate = os.environ.get("TTS_RATE", "-8%").strip()
+    tts_pitch = os.environ.get("TTS_PITCH", "-2Hz").strip()
+    ambient_music_path = os.environ.get("AMBIENT_MUSIC_PATH", "").strip()
+    ambient_music_volume = float(os.environ.get("AMBIENT_MUSIC_VOLUME", "0.65"))
+    ambient_music_mode = os.environ.get("AMBIENT_MUSIC_MODE", "procedural").strip()
+    improvement_sheet_name = os.environ.get(
+        "IMPROVEMENT_SHEET_NAME", "Improvement and Next Plan"
+    ).strip()
+    improvement_log_limit = int(os.environ.get("IMPROVEMENT_LOG_LIMIT", "10"))
+    promote_improvements = (
+        os.environ.get("PROMOTE_IMPROVEMENTS", "false").strip().lower() == "true"
+    )
+    max_promote_per_run = int(os.environ.get("MAX_PROMOTE_PER_RUN", "5"))
+    publish_live = os.environ.get("PUBLISH_LIVE", "false").lower() == "true"
+    max_rows_per_run = int(os.environ.get("MAX_ROWS_PER_RUN", "1"))
+
+    gc = get_sheets_client()
+    sh = gc.open_by_key(sheet_id)
+    log_improvement_plan(
+        sh,
+        sheet_name=improvement_sheet_name,
+        max_items=improvement_log_limit,
+    )
+
+    planner = sh.worksheet("Planner")
+    analytics = sh.worksheet("Platform_Analytics")
+
+    if promote_improvements:
+        promote_ready_improvements(
+            sh,
+            planner,
+            sheet_name=improvement_sheet_name,
+            max_promote=max_promote_per_run,
+        )
+
+    records = planner.get_all_records()
+    headers = planner.row_values(1)
+    status_col = headers.index("status") + 1
+    published_by_video = load_published_platforms(analytics)
+
+    pending_rows = []
+    for idx, row in enumerate(records, start=2):
+        status = str(row.get("status", "")).strip().upper()
+        vid = str(row.get("video_id", f"ROW-{idx}")).strip()
+        if status == "PENDING":
+            if len(published_by_video.get(vid, set())) >= (
+                3 if str(row.get("format", "short")).strip().lower() != "long" else 1
+            ):
+                planner.update_cell(idx, status_col, "PUBLISHED")
+                print(
+                    f"{vid}: already has all platform rows in Platform_Analytics; marking PUBLISHED"
+                )
+                continue
+            pending_rows.append((idx, row))
+
+    if not pending_rows:
+        print("No PENDING rows found in Planner.")
+        return 0
+
+    selected_rows = pending_rows[:max_rows_per_run]
+    print(
+        f"Found {len(pending_rows)} PENDING row(s); processing {len(selected_rows)} in this run."
+    )
+
+    yt_access_token = refresh_youtube_access_token(
+        yt_client_id, yt_client_secret, yt_refresh_token
+    )
+    meta_info = verify_meta_targets(fb_page_id, fb_page_token, ig_user_id)
+    print(
+        "Verified YouTube OAuth refresh and Meta targets:",
+        meta_info["ig"].get("username"),
+    )
+
+    now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+
+    for row_num, row in selected_rows:
+        video_id = str(row.get("video_id", f"ROW-{row_num}")).strip()
+        media_format = str(row.get("format", "short")).strip().lower()
+        if media_format not in ("short", "long"):
+            media_format = "short"
+
+        keywords = str(row.get("pixabay_keywords", "psychology")).strip()
+        script_text = str(
+            row.get("script_body") or row.get("hook_title") or ""
+        ).strip()
+        hook_title = str(row.get("hook_title") or video_id).strip()
+        thumb_text = str(row.get("thumb_text") or hook_title).strip()
+        yt_title = str(row.get("yt_title") or hook_title).strip()
+        yt_description = str(row.get("yt_description") or script_text).strip()
+        yt_tags = str(row.get("yt_tags") or "psychology,humanbehavior").strip()
+        ig_fb_caption = str(
+            row.get("ig_fb_caption") or f"{hook_title}\n\n{script_text}".strip()
+        ).strip()
+        clip_limit = 6 if media_format == "long" else 3
+        cue_max_words = 8 if media_format == "long" else 4
+        cue_wrap_width = 52 if media_format == "long" else 24
+
+        try:
+            clips = search_pixabay_videos(pixabay_key, keywords, limit=clip_limit)
+            print(f"{video_id} ({media_format}): found {len(clips)} Pixabay clip(s)")
+
+            with TemporaryDirectory() as tmp:
+                work_dir = Path(tmp)
+                audio_path = work_dir / "voiceover.mp3"
+                cues_path = work_dir / "cues.json"
+                out_mp4 = work_dir / f"{video_id}.mp4"
+                thumb_path = work_dir / f"{video_id}_thumb.jpg"
+
+                duration = synthesize_voiceover(
+                    script_text,
+                    audio_path,
+                    tts_voice,
+                    cues_out=cues_path,
+                    max_words=cue_max_words,
+                    wrap_width=cue_wrap_width,
+                    rate=tts_rate,
+                    pitch=tts_pitch,
+                )
+                mixed_audio_path = mix_ambient_bed(
+                    voice_mp3=audio_path,
+                    out_mp3=work_dir / "voiceover_mixed.mp3",
+                    work_dir=work_dir,
+                    music_path=ambient_music_path,
+                    volume=ambient_music_volume,
+                    mode=ambient_music_mode,
+                )
+                cue_count = (
+                    len(json.loads(cues_path.read_text(encoding="utf-8")))
+                    if cues_path.exists()
+                    else 0
+                )
+                print(f"{video_id}: duration={duration:.1f}s, cue_count={cue_count}")
+                downloaded = download_clips(clips, work_dir, limit=clip_limit)
+
+                if media_format == "long":
+                    render_long_video(
+                        downloaded,
+                        mixed_audio_path,
+                        hook_title,
+                        out_mp4,
+                        work_dir,
+                        script_body=script_text,
+                        cues_path=cues_path,
+                    )
+                else:
+                    render_vertical_reel(
+                        downloaded,
+                        mixed_audio_path,
+                        hook_title,
+                        out_mp4,
+                        work_dir,
+                        script_body=script_text,
+                        cues_path=cues_path,
+                    )
+
+                generate_thumbnail(out_mp4, thumb_text, thumb_path, work_dir)
+
+                media_url = upload_video_to_github_release(
+                    out_mp4, video_id, gh_repo, gh_token
+                )
+                print(
+                    f"{video_id}: hosted {media_format} URL -> {media_url} ({duration:.1f}s)"
+                )
+
+                thumb_url = ""
+                if thumb_path.exists():
+                    thumb_url = upload_video_to_github_release(
+                        thumb_path,
+                        video_id,
+                        gh_repo,
+                        gh_token,
+                        content_type="image/jpeg",
+                        asset_name=f"{video_id}_thumb.jpg",
+                    )
+                    print(f"{video_id}: hosted thumbnail URL -> {thumb_url}")
+
+                if not publish_live:
+                    planner.update_cell(row_num, status_col, "RENDERED_DRY_RUN")
+                    analytics.append_row([
+                        now_iso,
+                        video_id,
+                        f"media_release_{media_format}",
+                        0,
+                        0,
+                        0,
+                        0,
+                        f"format={media_format}; duration={duration:.1f}s; url={media_url}; thumb={thumb_url}",
+                    ])
+                else:
+                    done_platforms = published_by_video.setdefault(video_id, set())
+                    yt_platform = (
+                        "youtube_shorts" if media_format == "short" else "youtube_long"
+                    )
+
+                    yt_url = ""
+                    if yt_platform not in done_platforms:
+                        yt_url = upload_to_youtube(
+                            mp4_path=out_mp4,
+                            access_token=yt_access_token,
+                            title=yt_title,
+                            description=yt_description,
+                            tags_csv=yt_tags,
+                            is_short=(media_format == "short"),
+                        )
+                        if thumb_path.exists():
+                            try:
+                                upload_youtube_thumbnail(
+                                    yt_url, thumb_path, yt_access_token
+                                )
+                                print(f"{video_id}: custom YouTube thumbnail uploaded")
+                            except Exception as thumb_exc:
+                                print(
+                                    f"{video_id}: thumbnail upload warning ({thumb_exc})",
+                                    file=sys.stderr,
+                                )
+
+                        analytics.append_row([
+                            now_iso,
+                            video_id,
+                            yt_platform,
+                            0,
+                            0,
+                            0,
+                            0,
+                            f"url={yt_url}; media={media_url}; thumb={thumb_url}",
+                        ])
+                        done_platforms.add(yt_platform)
+                    else:
+                        print(f"{video_id}: skipping {yt_platform} (already logged)")
+
+                    if media_format == "short":
+                        if "facebook_reels" not in done_platforms:
+                            fb_url = upload_to_facebook_reel(
+                                mp4_path=out_mp4,
+                                page_id=fb_page_id,
+                                page_token=fb_page_token,
+                                caption=ig_fb_caption,
+                            )
+                            analytics.append_row([
+                                now_iso,
+                                video_id,
+                                "facebook_reels",
+                                0,
+                                0,
+                                0,
+                                0,
+                                f"url={fb_url}",
+                            ])
+                            done_platforms.add("facebook_reels")
+                        else:
+                            print(f"{video_id}: skipping facebook_reels (already logged)")
+
+                        if "instagram_reels" not in done_platforms:
+                            ig_url = upload_to_instagram_reel(
+                                ig_user_id=ig_user_id,
+                                page_token=fb_page_token,
+                                video_url=media_url,
+                                caption=ig_fb_caption,
+                            )
+                            analytics.append_row([
+                                now_iso,
+                                video_id,
+                                "instagram_reels",
+                                0,
+                                0,
+                                0,
+                                0,
+                                f"url={ig_url}",
+                            ])
+                            done_platforms.add("instagram_reels")
+                        else:
+                            print(f"{video_id}: skipping instagram_reels (already logged)")
+
+                    planner.update_cell(row_num, status_col, "PUBLISHED")
+        except Exception as exc:
+            planner.update_cell(row_num, status_col, "FAILED")
+            print(f"Error processing {video_id}: {exc}", file=sys.stderr)
+            return 1
+
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
