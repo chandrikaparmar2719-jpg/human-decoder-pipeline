@@ -111,6 +111,90 @@ def load_published_platforms(analytics_ws) -> dict[str, set[str]]:
     return published
 
 
+def _find_improvement_worksheet(sh: gspread.Spreadsheet, preferred_name: str):
+    target_norm = " ".join(preferred_name.strip().lower().split())
+    for ws in sh.worksheets():
+        ws_norm = " ".join(ws.title.strip().lower().split())
+        if ws_norm == target_norm:
+            return ws
+    for ws in sh.worksheets():
+        ws_norm = " ".join(ws.title.strip().lower().split())
+        if "improvement" in ws_norm or "next plan" in ws_norm:
+            return ws
+    return None
+
+
+def _pick_field(rec: dict, candidates: tuple[str, ...]) -> str:
+    lowered = {str(k).strip().lower(): v for k, v in rec.items()}
+    for cand in candidates:
+        val = lowered.get(cand.lower())
+        if val is not None and str(val).strip():
+            return str(val).strip()
+    return ""
+
+
+def log_improvement_plan(
+    sh: gspread.Spreadsheet,
+    sheet_name: str = "Improvement and Next Plan",
+    max_items: int = 10,
+) -> None:
+    try:
+        ws = _find_improvement_worksheet(sh, sheet_name)
+        if ws is None:
+            print(
+                f"[improvement-plan] tab '{sheet_name}' not found; skipping audit"
+            )
+            return
+
+        rows = ws.get_all_records()
+        if not rows:
+            print(f"[improvement-plan] '{ws.title}' has 0 data rows")
+            return
+
+        open_items = []
+        done_count = 0
+        for idx, rec in enumerate(rows, start=2):
+            status = _pick_field(
+                rec, ("status", "state", "progress", "done")
+            ).upper()
+            area = _pick_field(
+                rec, ("area", "track", "category", "module", "component")
+            )
+            item = _pick_field(
+                rec,
+                (
+                    "item",
+                    "improvement",
+                    "task",
+                    "plan",
+                    "action",
+                    "title",
+                    "notes",
+                    "description",
+                ),
+            )
+            priority = _pick_field(rec, ("priority", "severity", "impact"))
+
+            if not any((status, area, item, priority)):
+                continue
+
+            if status in ("DONE", "COMPLETED", "CLOSED", "PASSED", "PASS", "RESOLVED"):
+                done_count += 1
+                continue
+
+            open_items.append((idx, priority or "-", area or "general", status or "OPEN", item or "(no text)"))
+
+        print(
+            f"[improvement-plan] tab='{ws.title}' total_rows={len(rows)} open={len(open_items)} done={done_count}"
+        )
+        for row_idx, prio, area, status, item in open_items[: max(max_items, 1)]:
+            print(
+                f"[improvement-plan] row={row_idx} | prio={prio} | area={area} | status={status} | {item}"
+            )
+    except Exception as exc:
+        print(f"[improvement-plan] audit warning ({exc})", file=sys.stderr)
+
+
 def main() -> int:
     sheet_id = require_env("GOOGLE_SHEET_ID")
     pixabay_key = require_env("PIXABAY_API_KEY")
@@ -126,13 +210,23 @@ def main() -> int:
     tts_rate = os.environ.get("TTS_RATE", "-8%").strip()
     tts_pitch = os.environ.get("TTS_PITCH", "-2Hz").strip()
     ambient_music_path = os.environ.get("AMBIENT_MUSIC_PATH", "").strip()
-    ambient_music_volume = float(os.environ.get("AMBIENT_MUSIC_VOLUME", "0.16"))
+    ambient_music_volume = float(os.environ.get("AMBIENT_MUSIC_VOLUME", "0.65"))
     ambient_music_mode = os.environ.get("AMBIENT_MUSIC_MODE", "procedural").strip()
+    improvement_sheet_name = os.environ.get(
+        "IMPROVEMENT_SHEET_NAME", "Improvement and Next Plan"
+    ).strip()
+    improvement_log_limit = int(os.environ.get("IMPROVEMENT_LOG_LIMIT", "10"))
     publish_live = os.environ.get("PUBLISH_LIVE", "false").lower() == "true"
     max_rows_per_run = int(os.environ.get("MAX_ROWS_PER_RUN", "1"))
 
     gc = get_sheets_client()
     sh = gc.open_by_key(sheet_id)
+    log_improvement_plan(
+        sh,
+        sheet_name=improvement_sheet_name,
+        max_items=improvement_log_limit,
+    )
+
     planner = sh.worksheet("Planner")
     analytics = sh.worksheet("Platform_Analytics")
 
