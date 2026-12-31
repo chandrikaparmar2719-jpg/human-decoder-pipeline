@@ -127,6 +127,7 @@ def main() -> int:
     tts_pitch = os.environ.get("TTS_PITCH", "-2Hz").strip()
     ambient_music_path = os.environ.get("AMBIENT_MUSIC_PATH", "").strip()
     ambient_music_volume = float(os.environ.get("AMBIENT_MUSIC_VOLUME", "0.07"))
+    ambient_music_mode = os.environ.get("AMBIENT_MUSIC_MODE", "procedural").strip()
     publish_live = os.environ.get("PUBLISH_LIVE", "false").lower() == "true"
     max_rows_per_run = int(os.environ.get("MAX_ROWS_PER_RUN", "1"))
 
@@ -224,6 +225,7 @@ def main() -> int:
                     work_dir=work_dir,
                     music_path=ambient_music_path,
                     volume=ambient_music_volume,
+                    mode=ambient_music_mode,
                 )
                 cue_count = (
                     len(json.loads(cues_path.read_text(encoding="utf-8")))
