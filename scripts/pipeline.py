@@ -133,6 +133,15 @@ def _pick_field(rec: dict, candidates: tuple[str, ...]) -> str:
     return ""
 
 
+def _find_header_col(headers: list[str], candidates: tuple[str, ...]) -> int | None:
+    lowered = {str(h).strip().lower(): idx + 1 for idx, h in enumerate(headers)}
+    for cand in candidates:
+        col = lowered.get(cand.lower())
+        if col:
+            return col
+    return None
+
+
 def log_improvement_plan(
     sh: gspread.Spreadsheet,
     sheet_name: str = "Improvement and Next Plan",
@@ -141,9 +150,7 @@ def log_improvement_plan(
     try:
         ws = _find_improvement_worksheet(sh, sheet_name)
         if ws is None:
-            print(
-                f"[improvement-plan] tab '{sheet_name}' not found; skipping audit"
-            )
+            print(f"[improvement-plan] tab '{sheet_name}' not found; skipping audit")
             return
 
         rows = ws.get_all_records()
@@ -154,12 +161,8 @@ def log_improvement_plan(
         open_items = []
         done_count = 0
         for idx, rec in enumerate(rows, start=2):
-            status = _pick_field(
-                rec, ("status", "state", "progress", "done")
-            ).upper()
-            area = _pick_field(
-                rec, ("area", "track", "category", "module", "component")
-            )
+            status = _pick_field(rec, ("status", "state", "progress", "done")).upper()
+            area = _pick_field(rec, ("area", "track", "category", "module", "component"))
             item = _pick_field(
                 rec,
                 (
@@ -178,11 +181,13 @@ def log_improvement_plan(
             if not any((status, area, item, priority)):
                 continue
 
-            if status in ("DONE", "COMPLETED", "CLOSED", "PASSED", "PASS", "RESOLVED"):
+            if status in ("DONE", "COMPLETED", "CLOSED", "PASSED", "PASS", "RESOLVED", "PROMOTED"):
                 done_count += 1
                 continue
 
-            open_items.append((idx, priority or "-", area or "general", status or "OPEN", item or "(no text)"))
+            open_items.append(
+                (idx, priority or "-", area or "general", status or "OPEN", item or "(no text)")
+            )
 
         print(
             f"[improvement-plan] tab='{ws.title}' total_rows={len(rows)} open={len(open_items)} done={done_count}"
@@ -193,6 +198,98 @@ def log_improvement_plan(
             )
     except Exception as exc:
         print(f"[improvement-plan] audit warning ({exc})", file=sys.stderr)
+
+
+def promote_ready_improvements(
+    sh: gspread.Spreadsheet,
+    planner_ws,
+    sheet_name: str = "Improvement and Next Plan",
+    max_promote: int = 5,
+) -> int:
+    try:
+        ws = _find_improvement_worksheet(sh, sheet_name)
+        if ws is None:
+            print(f"[improvement-promote] tab '{sheet_name}' not found; skipping")
+            return 0
+
+        imp_headers = ws.row_values(1)
+        imp_status_col = _find_header_col(imp_headers, ("status", "state", "progress"))
+        if not imp_status_col:
+            print("[improvement-promote] no status column found; skipping")
+            return 0
+
+        planner_headers = planner_ws.row_values(1)
+        existing_ids = {
+            str(r.get("video_id", "")).strip()
+            for r in planner_ws.get_all_records()
+            if str(r.get("video_id", "")).strip()
+        }
+
+        rows = ws.get_all_records()
+        promoted = 0
+
+        for row_idx, rec in enumerate(rows, start=2):
+            if promoted >= max(max_promote, 1):
+                break
+
+            status = _pick_field(rec, ("status", "state", "progress")).upper()
+            if status != "READY":
+                continue
+
+            video_id = _pick_field(rec, ("video_id", "id")) or f"IMP-R{row_idx}"
+            if video_id in existing_ids:
+                ws.update_cell(row_idx, imp_status_col, "PROMOTED")
+                print(f"[improvement-promote] {video_id} already in Planner; marked PROMOTED")
+                continue
+
+            hook_title = (
+                _pick_field(rec, ("hook_title", "title", "item", "improvement", "task"))
+                or video_id
+            )
+            media_format = _pick_field(rec, ("format",)).lower()
+            if media_format not in ("short", "long"):
+                media_format = "short"
+
+            keywords = _pick_field(rec, ("pixabay_keywords", "keywords", "area")) or "psychology"
+            script_body = (
+                _pick_field(rec, ("script_body", "script", "notes", "description"))
+                or hook_title
+            )
+            thumb_text = _pick_field(rec, ("thumb_text",)) or hook_title
+            yt_title = _pick_field(rec, ("yt_title",)) or hook_title
+            yt_description = _pick_field(rec, ("yt_description",)) or script_body
+            yt_tags = _pick_field(rec, ("yt_tags",)) or "psychology,humanbehavior"
+            ig_fb_caption = (
+                _pick_field(rec, ("ig_fb_caption",))
+                or f"{hook_title}\n\n{script_body}".strip()
+            )
+
+            field_map = {
+                "video_id": video_id,
+                "format": media_format,
+                "status": "PENDING",
+                "pixabay_keywords": keywords,
+                "hook_title": hook_title,
+                "script_body": script_body,
+                "thumb_text": thumb_text,
+                "yt_title": yt_title,
+                "yt_description": yt_description,
+                "yt_tags": yt_tags,
+                "ig_fb_caption": ig_fb_caption,
+            }
+
+            new_row = [field_map.get(str(h).strip().lower(), "") for h in planner_headers]
+            planner_ws.append_row(new_row, value_input_option="USER_ENTERED")
+            ws.update_cell(row_idx, imp_status_col, "PROMOTED")
+            existing_ids.add(video_id)
+            promoted += 1
+            print(f"[improvement-promote] row={row_idx} promoted as {video_id} (PENDING)")
+
+        print(f"[improvement-promote] total promoted={promoted}")
+        return promoted
+    except Exception as exc:
+        print(f"[improvement-promote] warning ({exc})", file=sys.stderr)
+        return 0
 
 
 def main() -> int:
@@ -216,6 +313,10 @@ def main() -> int:
         "IMPROVEMENT_SHEET_NAME", "Improvement and Next Plan"
     ).strip()
     improvement_log_limit = int(os.environ.get("IMPROVEMENT_LOG_LIMIT", "10"))
+    promote_improvements = (
+        os.environ.get("PROMOTE_IMPROVEMENTS", "false").strip().lower() == "true"
+    )
+    max_promote_per_run = int(os.environ.get("MAX_PROMOTE_PER_RUN", "5"))
     publish_live = os.environ.get("PUBLISH_LIVE", "false").lower() == "true"
     max_rows_per_run = int(os.environ.get("MAX_ROWS_PER_RUN", "1"))
 
@@ -229,6 +330,14 @@ def main() -> int:
 
     planner = sh.worksheet("Planner")
     analytics = sh.worksheet("Platform_Analytics")
+
+    if promote_improvements:
+        promote_ready_improvements(
+            sh,
+            planner,
+            sheet_name=improvement_sheet_name,
+            max_promote=max_promote_per_run,
+        )
 
     records = planner.get_all_records()
     headers = planner.row_values(1)
