@@ -282,119 +282,20 @@ def synthesize_voiceover(
     return duration
 
 
-def _generate_procedural_ambient_bed(out_mp3: Path, duration: float) -> bool:
-    """Create a louder, speaker-audible ambient chord bed via FFmpeg."""
-    total_dur = max(duration + 2.0, 6.0)
-    filter_complex = (
-        f"aevalsrc=0.42*sin(2*PI*130.81*t)+0.32*sin(2*PI*196.00*t)+0.24*sin(2*PI*261.63*t)+0.16*sin(2*PI*392.00*t):"
-        f"s=44100:d={total_dur:.2f},"
-        f"highpass=f=120,lowpass=f=2200,tremolo=f=0.22:d=0.35,"
-        f"afade=t=in:st=0:d=1.0,afade=t=out:st={max(total_dur - 1.5, 0.0):.2f}:d=1.5[bed]"
-    )
-    try:
-        _run(
-            [
-                "ffmpeg",
-                "-y",
-                "-filter_complex",
-                filter_complex,
-                "-map",
-                "[bed]",
-                "-c:a",
-                "libmp3lame",
-                "-q:a",
-                "2",
-                str(out_mp3),
-            ],
-            timeout=180,
-        )
-        ok = out_mp3.exists() and out_mp3.stat().st_size > 0
-        if ok:
-            print(
-                f"Generated procedural ambient bed: {out_mp3.name} ({out_mp3.stat().st_size} bytes)"
-            )
-        return ok
-    except Exception as exc:
-        print(f"Procedural ambient bed failed ({exc})")
-        return False
-
-
 def mix_ambient_bed(
     voice_mp3: Path,
     out_mp3: Path,
     work_dir: Path,
     music_path: str | Path | None = None,
-    volume: float = 0.65,
-    mode: str = "procedural",
+    volume: float = 0.0,
+    mode: str = "off",
 ) -> Path:
-    mode_clean = (mode or "procedural").strip().lower()
+    mode_clean = (mode or "off").strip().lower()
     print(
-        f"Ambient mix config: mode={mode_clean}, path={music_path or '<none>'}, volume={volume}"
+        f"Ambient mix disabled (mode={mode_clean}, path={music_path or '<none>'}, volume={volume}); using dry voiceover"
     )
-    if mode_clean in ("off", "none", "false", "0"):
-        return voice_mp3
-
-    duration = _probe_duration(voice_mp3)
-    src: Path | None = None
-
-    candidate = Path(music_path).expanduser() if music_path else None
-    if candidate and candidate.exists() and candidate.is_file():
-        src = candidate
-    elif mode_clean == "procedural":
-        generated = work_dir / "ambient_procedural.mp3"
-        if _generate_procedural_ambient_bed(generated, duration):
-            src = generated
-
-    if not src:
-        print("Ambient music source unavailable; using dry voiceover")
-        return voice_mp3
-
-    vol = max(0.55, min(float(volume), 1.0))
-    fade_out_start = max(duration - 1.5, 0.0)
-    mixed_out = work_dir / out_mp3.name
-
-    filter_complex = (
-        f"[0:a]aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo,volume=0.90[voice];"
-        f"[1:a]aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo,"
-        f"volume={vol:.3f},afade=t=in:st=0:d=1.0,afade=t=out:st={fade_out_start:.2f}:d=1.5,"
-        f"atrim=0:{duration:.2f},asetpts=PTS-STARTPTS[bed];"
-        f"[voice][bed]amix=inputs=2:duration=first:weights=1.0 1.0:normalize=0,"
-        f"loudnorm=I=-14:TP=-1.0:LRA=11[out]"
-    )
-
-    try:
-        _run(
-            [
-                "ffmpeg",
-                "-y",
-                "-i",
-                str(voice_mp3),
-                "-stream_loop",
-                "-1",
-                "-i",
-                str(src),
-                "-filter_complex",
-                filter_complex,
-                "-map",
-                "[out]",
-                "-c:a",
-                "libmp3lame",
-                "-b:a",
-                "192k",
-                str(mixed_out),
-            ],
-            timeout=300,
-        )
-        _log_volume_stats("voiceover_dry", voice_mp3)
-        _log_volume_stats("ambient_bed_raw", src)
-        _log_volume_stats("voiceover_mixed", mixed_out)
-        print(
-            f"Ambient music mixed successfully -> {mixed_out.name} (effective vol={vol:.3f})"
-        )
-        return mixed_out
-    except Exception as exc:
-        print(f"Ambient music mix failed ({exc}); falling back to dry voiceover")
-        return voice_mp3
+    _log_volume_stats("voiceover_dry", voice_mp3)
+    return voice_mp3
 
 
 def download_clips(urls: list[str], work_dir: Path, limit: int = 3) -> list[Path]:
@@ -767,6 +668,26 @@ def generate_thumbnail(
     return out_jpg
 
 
+def _delete_existing_assets(
+    repo: str,
+    release_id: int,
+    asset_name: str,
+    headers: dict[str, str],
+) -> None:
+    assets_url = f"https://api.github.com/repos/{repo}/releases/{release_id}/assets"
+    assets_resp = requests.get(assets_url, headers=headers, timeout=30)
+    assets_resp.raise_for_status()
+    for asset in assets_resp.json():
+        if asset.get("name") == asset_name:
+            del_resp = requests.delete(
+                f"https://api.github.com/repos/{repo}/releases/assets/{asset['id']}",
+                headers=headers,
+                timeout=30,
+            )
+            if del_resp.status_code != 404:
+                del_resp.raise_for_status()
+
+
 def upload_video_to_github_release(
     mp4_path: Path,
     video_id: str,
@@ -802,32 +723,29 @@ def upload_video_to_github_release(
     upload_url = release_data["upload_url"].split("{", 1)[0]
 
     final_name = asset_name or f"{video_id}.mp4"
+    _delete_existing_assets(repo, release_id, final_name, headers)
 
-    assets_resp = requests.get(
-        f"{base_url}/{release_id}/assets", headers=headers, timeout=30
-    )
-    assets_resp.raise_for_status()
-    for asset in assets_resp.json():
-        if asset.get("name") == final_name:
-            requests.delete(
-                f"https://api.github.com/repos/{repo}/releases/assets/{asset['id']}",
-                headers=headers,
-                timeout=30,
-            ).raise_for_status()
+    upload_headers = {
+        "Authorization": f"Bearer {token}",
+        "Accept": "application/vnd.github+json",
+        "Content-Type": content_type,
+    }
 
-    with open(mp4_path, "rb") as fh:
-        up_resp = requests.post(
-            upload_url,
-            headers={
-                "Authorization": f"Bearer {token}",
-                "Accept": "application/vnd.github+json",
-                "Content-Type": content_type,
-            },
-            params={"name": final_name},
-            data=fh,
-            timeout=600,
-        )
-    up_resp.raise_for_status()
+    for attempt in range(2):
+        with open(mp4_path, "rb") as fh:
+            up_resp = requests.post(
+                upload_url,
+                headers=upload_headers,
+                params={"name": final_name},
+                data=fh,
+                timeout=600,
+            )
+        if up_resp.status_code in (409, 422) and attempt == 0:
+            _delete_existing_assets(repo, release_id, final_name, headers)
+            continue
+        up_resp.raise_for_status()
+        break
+
     asset_info = up_resp.json()
     download_url = asset_info.get("browser_download_url")
     if not download_url:
